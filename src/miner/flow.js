@@ -41,7 +41,7 @@
 //   f.acked(op.ref, hash);                     // the hash the signer produced, so the quote can be cancelled
 //   f.sync(state.bookFor(market, 0).orders()); // reconcile against the real book, once a second
 //   f.stat();                                  // spread, depth, fair deviation, requotes, fills, inventory
-import { quoteMath, skewOf, sizeForNotional, needsRequote, quoteMode } from '../quote-math.js';
+import { quoteMath, skewOf, sizeForNotional, needsRequote, quoteMode, rungPrice, rungSize } from '../quote-math.js';
 
 const num = (v, d) => { const n = Number(v); return Number.isFinite(n) ? n : d; };
 const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
@@ -127,6 +127,7 @@ export function createFlow({
   const best = Array.from({ length: O }, () => ({ bid: null, ask: null, bidSize: 0, askSize: 0 }));
   const others = Array.from({ length: O }, () => ({ bid: null, ask: null }));
   let ref = 0, placed = 0, cancelled = 0, requoted = 0, taken = 0, filled = 0, filledSize = 0, floors = 0, pulled = 0;
+  let makerOps = 0;
   let cursor = 0, pendingCancelKey = null;
   let drift = new Array(O).fill(0);
   // THE GRID WALK IS GATED, and it has to be. When every level is quoted and the fair has not moved, a call that
@@ -177,13 +178,24 @@ export function createFlow({
       confidence: conf, minConf, lowConfSpread,
       others: others[o].bid == null && others[o].ask == null ? null : { bid: others[o].bid, ask: others[o].ask },
     });
-    const base = side === 'bid' ? q.bid - l * rung : q.ask + l * rung;
-    const price = r6(clamp(base, t, 1 - t));
-    if (!(price > 0) || !(price < 1)) return null;
-    const sz = sizeForNotional({ size: size * (floor ? num(floorSizeFraction, 0.25) : 1) / Math.max(1, l + 1), price, minNotional });
+    // the rung geometry comes from lib/quote-math.js, the same two functions the live maker's ladder is built from —
+    // the harness laddered for a year while the live maker showed one price a side, so every fill rate and every
+    // adverse-selection number measured here belonged to a book shape production did not have. A rung with no room
+    // left on the grid is NULL rather than clamped onto the edge: three orders on the bottom tick is not depth.
+    const price = rungPrice({ touch: side === 'bid' ? q.bid : q.ask, level: l, buy: side === 'bid', ladderTick: rung, tick: t });
+    if (price == null) return null;
+    const sz = rungSize({ size: size * (floor ? num(floorSizeFraction, 0.25) : 1), level: l, price, minNotional });
     if (!(sz > 0)) return null;
     return { price, size: r6(sz), floor };
   }
+
+  /// Is a taker DUE? `takers` is a share of the flow, not a per-call coin flip, and the difference is the whole
+  /// behaviour of the model. As a coin flip it is a share of the CALL rate: the caller asking for 10,000 ops a
+  /// second gets 3,500 takers a second against makers whose work is driven by a wall clock, the book is eaten
+  /// faster than it is replenished, and the measured venue ends up sequencing takes into an empty book — 38,025
+  /// takes against 252 quotes, 15 resting orders on a grid of 36, in the first run of this. Held as a ratio
+  /// against the maker ops actually produced, consumption is proportional to replenishment at any call rate.
+  const takerDue = () => taken * (1 - T) < makerOps * T;
 
   /// one taker. It crosses the touch of the side the walk favours (informed) or a coin flip (noise), IOC so the
   /// resting set stays the makers' ladders and nothing else.
@@ -199,6 +211,10 @@ export function createFlow({
     const price = r6(clamp(buy ? px + rung : px - rung, t, 1 - t));
     const sz = sizeForNotional({ size: Math.max(0.01, num(takeSize, 3) * (0.5 + rnd())), price, minNotional });
     taken += 1;
+    // the touch it just crossed is about to be gone, so look at the grid again rather than waiting for the next
+    // sync: the inventory still moves only on the matcher's word, but the maker should not leave a hole for a
+    // second because nobody told it its quote was lifted
+    dirty = true;
     return { t: 'add', kind: 'take', ref: `t${++ref}`, market, outcome: o, buy, price, size: r6(sz), userIndex: M + Math.floor(rnd() * 4), ioc: true, postOnly: false };
   }
 
@@ -260,9 +276,11 @@ export function createFlow({
      */
     next(at = num(now(), 0)) {
       walk(at);
-      if (pendingCancelKey) { pendingCancelKey = null; const a = makerAction(at); if (a) return a; }
-      if (rnd() < T) { const a = take(at); if (a) return a; }
-      return makerAction(at) || take(at);
+      if (pendingCancelKey) { pendingCancelKey = null; const a = makerAction(at); if (a) { makerOps += 1; return a; } }
+      if (takerDue()) { const a = take(at); if (a) return a; }
+      const m = makerAction(at);
+      if (m) { makerOps += 1; return m; }
+      return takerDue() ? take(at) : null;
     },
     /// the hash the caller's signer produced for an intent. Only quotes need it (a cancel names a hash already).
     acked(r, hash) {
@@ -341,7 +359,8 @@ export function createFlow({
       return {
         makers: M, levels: L, outcomes: O, grid: M * O * 2 * L,
         placed, cancelled, requoted, pulled, floors, taken, fills: filled, filledSize: r6(filledSize),
-        quotes: quotes.size, tracked: byHash.size, gridWalks, gridSkips,
+        quotes: quotes.size, tracked: byHash.size, gridWalks, gridSkips, makerOps,
+        takerShare: makerOps + taken > 0 ? r6(taken / (makerOps + taken)) : null,
         spreadCents: mean(spreads), fairDevCents: mean(devs), depthAtTouch: mean(depths),
         fair: ps.map((p) => r6(p)), confidence: r6(conf), inventory: inv, inventoryMax: inv.length ? Math.max(...inv) : 0,
       };

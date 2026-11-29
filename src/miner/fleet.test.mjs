@@ -33,13 +33,13 @@ const fakeMiners = () => {
   const log = [];
   const make = (shard, st = {}) => {
     const m = { shard, started: false, stopped: false, s: { index: -1, epoch: 0, offset: -1, stalled: null, batches: 0, votes: 0, dissents: 0, resting: 0, lagSeconds: -1, votesPending: 0, voteFailures: 0, voteRetried: 0, errors: 0, ...st },
-      async start() { m.started = true; log.push(`start ${shard}`); }, async stop() { m.stopped = true; log.push(`stop ${shard}`); }, status: () => ({ shard, ...m.s }), quorum: { finalIndex: -1, halted: false } };
+      async start() { m.started = true; log.push(`start ${shard}`); }, async stop() { m.stopped = true; log.push(`stop ${shard}`); }, status: () => ({ shard, ...m.s }), get stalled() { return m.s.stalled; }, quorum: { finalIndex: -1, halted: false } };
     return m;
   };
   return { log, make };
 };
 
-test('the fleet mines the static list plus what the engine lists, stops what disappears, and keeps the last answer on a failed poll', async () => {
+test('the fleet mines the static list plus what the engine lists, stops what is absent from 3 good polls, and keeps the last answer on a failed, empty or unloaded poll', async () => {
   const { log, make } = fakeMiners(); const made = new Map();
   let answer = { markets: [{ market: 100, outcome: 0 }, { market: 100, outcome: 1 }, { market: 200, outcome: 0 }] }; let fail = false; let polls = 0;
   const fetchImpl = async (url) => { polls++; assert.match(url, /\/v1\/l3\/markets$/); if (fail) throw new Error('ECONNREFUSED'); return { ok: true, json: async () => answer }; };
@@ -48,23 +48,119 @@ test('the fleet mines the static list plus what the engine lists, stops what dis
   assert.deepEqual(fleet.shards().sort(), ['100', '200', '7']);
   assert.equal(fleet.status().engine.url, 'http://engine.test');
   assert.deepEqual(fleet.status().engine.listed, ['100', '200']);
-  // the engine drops 200 and adds 300: 200's miner stops, 300's starts, the static 7 stays
+  // the engine drops 200 and adds 300: 300 starts at once, 200 stays until it has been absent from 3 good polls
   answer = { markets: [{ market: 100, outcome: 0 }, { market: 300, outcome: 0 }] };
   await fleet.reconcile();
-  assert.deepEqual(fleet.shards().sort(), ['100', '300', '7']);
-  assert.ok(made.get('200').stopped && made.get('300').started);
-  // the engine is unreachable: nothing changes, the error is counted and named
+  assert.deepEqual(fleet.shards().sort(), ['100', '200', '300', '7']);
+  assert.ok(made.get('300').started && !made.get('200').stopped);
+  assert.equal(fleet.status().shards['200'].missingPolls, 1);
+  // the engine is unreachable: nothing changes, the error is counted and named, and absence is not counted
   fail = true; await fleet.reconcile();
-  assert.deepEqual(fleet.shards().sort(), ['100', '300', '7']);
+  assert.deepEqual(fleet.shards().sort(), ['100', '200', '300', '7']);
   assert.equal(fleet.status().engine.pollErrors, 1); assert.match(fleet.status().engine.lastPollError, /ECONNREFUSED/);
-  // the engine answers an empty list: only the static shard remains
+  assert.equal(fleet.status().shards['200'].missingPolls, 1);
+  // the engine ANSWERS an empty list, then one taken with its market cache unloaded (2026-11-28: a booting engine's
+  // answers stopped live shards and started hundreds of dead ones): both keep the last good list, neither counts
   fail = false; answer = { markets: [] }; await fleet.reconcile();
-  assert.deepEqual(fleet.shards(), ['7']);
+  answer = { loaded: 0, markets: [{ market: 100 }, ...Array.from({ length: 40 }, (_, i) => ({ market: 5000 + i }))] }; await fleet.reconcile();
+  answer = { markets: 'nope' }; await fleet.reconcile();
+  assert.deepEqual(fleet.shards().sort(), ['100', '200', '300', '7']);
+  assert.equal(fleet.status().engine.badPolls, 3); assert.match(fleet.status().engine.lastBadPoll.why, /no markets list/);
   assert.equal(fleet.status().engine.pollErrors, 1);
+  assert.deepEqual(fleet.status().engine.listed, ['100', '300']);
+  assert.equal(fleet.status().shards['200'].missingPolls, 1);
+  // two more good polls without 200: the third lets it go
+  answer = { loaded: 12, markets: [{ market: 100, outcome: 0 }, { market: 300, outcome: 0 }] };
+  await fleet.reconcile(); assert.ok(fleet.shards().includes('200'));
+  await fleet.reconcile();
+  assert.deepEqual(fleet.shards().sort(), ['100', '300', '7']); assert.ok(made.get('200').stopped);
+  // a sighting clears the count: 300 missing once, listed again, missing twice more — still running
+  answer = { markets: [{ market: 100 }] }; await fleet.reconcile();
+  answer = { markets: [{ market: 100 }, { market: 300 }] }; await fleet.reconcile();
+  answer = { markets: [{ market: 100 }] }; await fleet.reconcile(); await fleet.reconcile();
+  assert.deepEqual(fleet.shards().sort(), ['100', '300', '7'], 'absences that were not in a row');
   await fleet.stop();
   assert.ok(made.get('7').stopped && made.get('100').stopped && made.get('300').stopped);
-  assert.equal(polls, 4);
+  assert.equal(polls, 12);
   assert.deepEqual(log.filter((l) => l.startsWith('start')).sort(), ['start 100', 'start 200', 'start 300', 'start 7']);
+});
+
+test('the fleet of 9079b4b obeyed every answer: a partial list stopped live shards, an unloaded one started every book (the old rule, pinned by stopAfter 1 and no cap)', async () => {
+  // what the new defaults replace, shown with the knobs that reproduce the old behaviour: stopAfter 1 and maxStarts 0
+  // (no cap) and an unloaded answer accepted — one booting-engine poll then moves the whole fleet
+  const { make } = fakeMiners();
+  let answer = { markets: [{ market: 1 }, { market: 2 }, { market: 3 }] };
+  const fleet = createFleet({ newMiner: (s) => make(s), engineUrl: 'http://e', pollMs: 0, logger: () => {}, stopAfter: 1, maxStarts: 0, acceptUnloaded: true, fetchImpl: async () => ({ ok: true, json: async () => answer }) });
+  await fleet.start();
+  answer = { markets: [{ market: 1 }] }; await fleet.reconcile();
+  assert.deepEqual(fleet.shards(), ['1'], 'one partial answer stopped two live shards');
+  answer = { loaded: 0, markets: Array.from({ length: 50 }, (_, i) => ({ market: 100 + i })) }; await fleet.reconcile();
+  assert.equal(fleet.shards().length, 50, 'and one unloaded answer started fifty dead ones');
+  await fleet.stop();
+});
+
+test('new shard starts per poll are capped; the rest start on the following polls; static shards are never held back', async () => {
+  const { make } = fakeMiners();
+  const many = Array.from({ length: 40 }, (_, i) => ({ market: 9000 + i }));
+  const fleet = createFleet({ newMiner: (s) => make(s), static: ['1', '2'], engineUrl: 'http://e', pollMs: 0, logger: () => {}, maxStarts: 16, fetchImpl: async () => ({ ok: true, json: async () => ({ markets: many }) }) });
+  await fleet.start();
+  assert.equal(fleet.shards().length, 18, '2 static + the first 16 listed');
+  assert.equal(fleet.status().engine.startsDeferred, 24);
+  await fleet.reconcile(); assert.equal(fleet.shards().length, 34);
+  await fleet.reconcile(); assert.equal(fleet.shards().length, 42);
+  assert.equal(fleet.status().engine.maxStarts, 16);
+  await fleet.stop();
+});
+
+test('a stalled shard is re-armed with backoff — stopped and started again — and a clean run resets the backoff', async () => {
+  const { log, make } = fakeMiners(); const made = []; let t = 1_000_000;
+  const fleet = createFleet({ newMiner: (s) => { const m = make(s); made.push(m); return m; }, static: ['a', 'b'], logger: () => {}, now: () => t, rearmMs: 1000, rearmMaxMs: 4000, rearmCheckMs: 3600000 });
+  await fleet.start();
+  const cur = () => made.filter((m) => m.shard === 'a').at(-1);
+  cur().s.stalled = 'the log skipped from 3 to 5';
+  await fleet.rearmPass();                                 // the stall is seen: a wait is armed, nothing restarted yet
+  assert.equal(made.filter((m) => m.shard === 'a').length, 1);
+  assert.ok(fleet.status().shards.a.nextRearmAt);
+  t += 999; await fleet.rearmPass(); assert.equal(made.filter((m) => m.shard === 'a').length, 1, 'not before its wait');
+  t += 1; await fleet.rearmPass();
+  assert.equal(made.filter((m) => m.shard === 'a').length, 2, 're-armed: a fresh miner for the shard');
+  assert.ok(made[0].stopped && cur().started); assert.equal(fleet.status().rearms, 1); assert.equal(fleet.status().shards.a.rearms, 1);
+  // it stalls again: the wait doubles (2 s), then doubles again (4 s, the max), and stays at the max
+  const waits = [];
+  for (let k = 0; k < 3; k++) {
+    cur().s.stalled = 'the log skipped again'; await fleet.rearmPass();
+    const at = Date.parse(fleet.status().shards.a.nextRearmAt); waits.push(at - t); t = at; await fleet.rearmPass();
+  }
+  assert.deepEqual(waits, [2000, 4000, 4000]);
+  assert.equal(fleet.status().rearms, 4);
+  // b never stalled and was never touched
+  assert.equal(made.filter((m) => m.shard === 'b').length, 1);
+  // a long clean run forgets the backoff: the next stall waits the base again
+  await fleet.rearmPass(); t += 3600000; await fleet.rearmPass();
+  cur().s.stalled = 'once more'; await fleet.rearmPass();
+  assert.equal(Date.parse(fleet.status().shards.a.nextRearmAt) - t, 1000);
+  await fleet.stop();
+  assert.ok(log.includes('stop a') && log.filter((l) => l === 'start a').length === 5);
+});
+
+test('/livez is 200 once the fleet has started whatever the soundness; /healthz is the soundness report and may be 503; status says why a shard dissents and which build runs', async () => {
+  const { make } = fakeMiners(); const miners = new Map();
+  const fleet = createFleet({ newMiner: (s) => { const m = make(s); miners.set(s, m); return m; }, static: ['a'], logger: () => {}, build: 'abc1234' });
+  assert.equal(fleet.live().ok, false, 'not started: not live');
+  await fleet.start();
+  miners.get('a').s.lastVote = { index: 9, ok: false, why: 'roots differ', cause: 'fillsRoot' };
+  miners.get('a').s.dissentsBy = { fillsRoot: 1 };
+  const server = fleet.serve(0, '127.0.0.1'); await new Promise((r) => server.once('listening', r));
+  const port = server.address().port;
+  try {
+    const live = await fetch(`http://127.0.0.1:${port}/livez`); assert.equal(live.status, 200);
+    const lj = await live.json(); assert.equal(lj.ok, true); assert.equal(lj.build, 'abc1234');
+    const health = await fetch(`http://127.0.0.1:${port}/healthz`); assert.equal(health.status, 503, 'the soundness report answers 503 for a disagreeing shard');
+    const hj = await health.json();
+    assert.equal(hj.build, 'abc1234'); assert.equal(hj.shards.a.cause, 'fillsRoot'); assert.deepEqual(hj.shards.a.dissentsBy, { fillsRoot: 1 });
+    assert.match(fleet.metricsText(), /rolla_l3_build_info\{miner="",build="abc1234"\} 1/);
+  } finally { server.close(); await fleet.stop(); }
+  assert.equal(fleet.live().ok, false, 'stopping is not live');
 });
 
 test('health: starting is not broken, an idle shard is fine, a dissent it recovered from is fine; disagreeing now, a stall or a vote backlog is not; a miner that fails to start is retried', async () => {
@@ -121,14 +217,22 @@ test('one fleet, two shards, real miners over a FileLog: each shard is replayed 
   const s = fleet.status();
   assert.equal(s.ok, true, JSON.stringify(s.shards)); assert.equal(s.shards['41'].votes, 1); assert.equal(s.shards['42'].votes, 2); assert.equal(s.shards['42'].dissents, 0);
   await until(() => fleet.status().shards['42']?.finalIndex === 1, 5000);   // its own votes reach its own quorum (threshold 1)
-  // a batch from a stranger stalls that shard only, and the fleet says so
+  // A batch from a STRANGER is not a batch: it is ignored and counted, and the shard goes on with the sequencer's next.
+  // It used to stall the shard — for good, since nothing re-armed a stall — so one record written to orders.<shard> by
+  // anyone who could reach the broker took every miner off that shard without a vote or a dissent to show for it.
   const stranger = privateKeyToAccount(generatePrivateKey());
   const bad = { shard: '41', epoch: 0, index: 1, seqFrom: 0, seqTo: 0, prevRoot: last['41'], ordersRoot: ordersRootOf([]), fillsRoot: fillsRootOf([]), bookHash: ZERO32, ops: [] };
   bad.batchRoot = batchRootOf(bad); bad.sig = await signDigest(stranger, bad.batchRoot);
   await log.append(ordersTopic('41'), bad);
-  await until(() => !!fleet.status().shards['41'].stalled, 5000);
-  assert.equal(fleet.healthy(), false); assert.equal(fleet.status().shards['42'].ok, true);
-  assert.match(fleet.metricsText(), /rolla_l3_stalled\{shard="41",miner="0x[0-9a-f]+"\} 1/);
+  await log.append(ordersTopic('41'), 'not even an object'); await log.append(ordersTopic('41'), { shard: '41', hello: 'world' });
+  await until(() => fleet.status().shards['41'].ignored === 3, 5000);
+  assert.equal(fleet.status().shards['41'].stalled, null, 'a record nobody signed stalled the shard'); assert.equal(fleet.healthy(), true);
+  assert.match(fleet.status().shards['41'].lastIgnored.why, /carries no batch index and root/);
+  await seal('41', 1);                                           // the real batch 1, after the forgery of it
+  await until(() => fleet.status().shards['41']?.index === 1, 5000);
+  assert.equal(fleet.status().shards['41'].votes, 2); assert.equal(fleet.status().shards['41'].dissents, 0);
+  assert.match(fleet.metricsText(), /rolla_l3_ignored_records_total\{shard="41",miner="0x[0-9a-f]+"\} 3/);
+  assert.match(fleet.metricsText(), /rolla_l3_stalled\{shard="41",miner="0x[0-9a-f]+"\} 0/);
   await fleet.stop(); await log.close(); await verifier.close();
   // the journals are per shard, under one directory
   assert.ok(fs.existsSync(path.join(dir, 'journal', '41.batches.jsonl')) && fs.existsSync(path.join(dir, 'journal', '42.batches.jsonl')));
@@ -270,7 +374,7 @@ function listFleet({ me, roster, replicas, shards, assign, fixed = [] }) {
   const fleet = createFleet({
     newMiner: (s) => { const m = { start: async () => m, stop: async () => {}, status: () => ({ index: -1, votes: 0, dissents: 0, resting: 0, lagSeconds: 0, votesPending: 0, batches: 0, stalled: null, errors: 0 }), metrics: () => ({}), quorum: null };
       made.set(s, m); return m; },
-    static: fixed, engineUrl: 'http://engine.test/', pollMs: 0, address: me, fetchImpl, logger: () => {},
+    static: fixed, engineUrl: 'http://engine.test/', pollMs: 0, address: me, fetchImpl, logger: () => {}, maxStarts: 0,   // the SET is under test, not the pacing of its starts
     env: { L3_SHARD_ASSIGN: assign ? '1' : '0', L3_SHARD_REPLICAS: String(replicas) },
   });
   return fleet;

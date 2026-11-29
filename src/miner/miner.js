@@ -24,22 +24,57 @@
 // — and it is how a restart catches up without asking the sequencer for anything: replay the local journal,
 // then resume the subscription at lastOffset+1.
 //
+// Sign once, resend always (signed.js): what the miner signed for an index is written down before it is sent, and
+// a batch it meets again — after a checkpoint restore, a journal that would not replay, a venue checkpoint — gets the
+// vote it already has, never a second signature. A miner whose recomputed root differs from the one it signed
+// publishes NOTHING new for that index and reports `selfContradiction`.
+//
+// A stall is not terminal and cannot be ordered from outside: a record in the orders topic that is not a batch
+// signed by an allowed sequencer is ignored and counted; a batch the miner cannot apply draws a signed DISSENT that
+// says why; only a gap in the index chain (or a book that broke mid-batch) stalls, and fleet.js re-arms that.
+//
 // Observability: /healthz and /metrics in the shape engine/rolla-node.mjs established.
 import fs from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
 import http from 'node:http';
 import path from 'node:path';
 import { createBook } from '../matcher.js';
-import { parseL3Order, BOOK_DOMAIN, signL3Final } from '../desk.js';
+import { parseL3Order, BOOK_DOMAIN } from '../desk.js';
 import { fillsRootOf, ordersRootOf, batchRootOf, voteDigestOf, merkleProof, fillLeaf, shardId, ZERO32 } from './merkle.js';
-import { createVerifier, recoverDigestSigner, signDigest } from './verify.js';
-import { createQuorum } from './quorum.js';
+import { createVerifier, recoverDigestSigner } from './verify.js';
+import { signDigest, signFinal } from './sign.js';
+import { createQuorum, dissentCause } from './quorum.js';
+import { createSigned } from './signed.js';
 import * as checkpoint from './checkpoint.js';
 import { rewardsFromEnv } from './rewards.js';
 import { ordersTopic, votesTopic } from './log.js';
 import { createCommitState } from './commit-state.js';
 
 const lower = (a) => String(a || '').toLowerCase();
+const HEX32 = /^0x[0-9a-fA-F]{64}$/;
+const hex32 = (x) => (typeof x === 'string' && HEX32.test(x) ? x : ZERO32);
+const safeInt = (x) => Number.isSafeInteger(Number(x)) && Number(x) >= 0 && x !== null && x !== '' && typeof x !== 'boolean';
+
+/**
+ * buildId(env) — which build this is, for the vote and the status: `L3_BUILD` when the image sets it (the image's
+ * commit is the useful answer), else `<name>@<version>` of the nearest package.json above this file — the miner
+ * repo's in the public image, the app's in the monorepo. On 2026-11-29 the fleet ran two images (96d2dc6 on two
+ * machines, 9358df9 on one) that differed in exactly one restore rule, and telling which machine ran which meant
+ * matching image build times against deploy times by hand. Read once.
+ */
+let BUILD_ID;
+export function buildId(env = process.env) {
+  if (env && env.L3_BUILD) return String(env.L3_BUILD).slice(0, 64);
+  if (BUILD_ID !== undefined) return BUILD_ID;
+  BUILD_ID = null;
+  try {
+    let d = path.dirname(new URL(import.meta.url).pathname);
+    for (let k = 0; k < 6 && !BUILD_ID; k++, d = path.dirname(d)) {
+      try { const j = JSON.parse(fs.readFileSync(path.join(d, 'package.json'), 'utf8')); if (j && j.version) BUILD_ID = `${j.name || 'l3-miner'}@${j.version}`; } catch { }
+    }
+  } catch { }
+  return BUILD_ID;
+}
 
 // ---------------------------------------------------------------------------------------- the shard's books
 /// The deterministic state machine a batch is applied to — the SAME code in the sequencer and in every miner,
@@ -104,7 +139,9 @@ export function createShardState({ newBook = null, logger = null, commit = null,
     return b;
   }
   /// apply one op. Returns the matcher's result for an add, { fills: [] } for a cancel.
-  function apply(op) {
+  /// `parsed`: the op's order, already through parseL3Order — a miner parses every order BEFORE it applies the first
+  /// (handleBatch), so that an order that does not parse costs a dissent and not a half-applied batch.
+  function apply(op, parsed = null) {
     seq++; applied++;
     if (op.t === 'cancel') {
       const b = books.get(keyOf(op.market, op.outcome));
@@ -112,7 +149,7 @@ export function createShardState({ newBook = null, logger = null, commit = null,
       if (o) { cancels++; cs.cancelled(o.hash); } else rejects++;
       return { fills: [], cancelled: !!o, remaining: o ? o.remaining : 0n, reason: o ? null : 'unknown order' };
     }
-    const o = parseL3Order(op.order);
+    const o = parsed || parseL3Order(op.order);
     const b = bookFor(o.marketId, o.outcome);
     const user = lower(o.user);
     const r = b.add({ hash: op.hash, user, buy: o.buy, price: o.price, size: o.size, postOnly: o.postOnly, ioc: o.ioc, ts: op.at || 0 });
@@ -173,17 +210,19 @@ export async function bookFactory({ env = process.env, dir = null, logger = null
  *               BOOK_DOMAIN(domain.chainId, bookL3) — exactly RollaBookL3.finalDigest — which is what the engine
  *               brings on chain in attest() (docs/L3-MINERS.md §4, L3_SETTLE=root). Unset: votes carry no finality
  *               signature, and the batch can be final off chain but never attested.
+ *   build       the build id carried in every vote and in status (default buildId(env): L3_BUILD, else the package version)
  *   tamper      TEST HOOK: (batch, fills) => fills — a Byzantine miner. Never set in production.
  */
 export function createMiner({
   shard, log, account, domain = null, dir = null, newBook = null, verifier = null, workers = null,
   sequencers = null, grantOf = null, watchVotes = true, threshold = 2, staleMs = 30000, commit = null,
-  bookL3 = null, tamper = null, onBatch = null, onVote = null, logger: logFn = console.log, env = process.env,
+  bookL3 = null, tamper = null, onBatch = null, onVote = null, logger: logFn = console.log, env = process.env, build = undefined,
 } = {}) {
   if (!shard) throw new Error('a miner needs a shard');
   if (!log) throw new Error('a miner needs a log');
   if (!account?.address) throw new Error('a miner needs an account');
   const address = lower(account.address);
+  const BUILD = build === undefined ? buildId(env) : build;
   const dom = domain || BOOK_DOMAIN(Number(env.CHAIN_ID || 46630), env.PREDICT_BOOK || '0x' + '00'.repeat(20));
   // An EMPTY allowlist means "any signer", not "nobody": run.mjs always passes an array (`L3_SEQUENCERS.split(',')`)
   // and says so in its own warning, but `[]` is truthy, so an unset L3_SEQUENCERS built a Set that matches no
@@ -201,7 +240,13 @@ export function createMiner({
   const ownVerifier = !verifier;
   const orders = ordersTopic(shard), votes = votesTopic(shard);
   const rewards = watchVotes ? rewardsFromEnv(env) : null;
-  const quorum = watchVotes ? createQuorum({ threshold, rewards, logger: logFn }) : null;
+  // The miner's OWN view of finality: what it has earned, whether it sees a fork. It decides nothing — the engine's
+  // quorum does — so its window is small (L3_QUORUM_PENDING, 1024 here against the engine's 4096): a fleet member
+  // holds one of these per shard on a 1 GB machine, and on 2026-11-29 the ones on halted shards held 7,000 to 54,000
+  // slots each and took the process down with them (exit 134, four times in three days).
+  const quorum = watchVotes ? createQuorum({ threshold, rewards, logger: logFn, pending: Math.max(64, Number(env.L3_QUORUM_PENDING || 1024)) }) : null;
+  // what this miner has signed, per index (signed.js): consulted before every signature, written before every send
+  const signed = createSigned({ dir, shard, address, keep: Number(env.L3_SIGNED_KEEP || 128), fsync: env.L3_SIGNED_FSYNC === '1', logger: logFn });
 
   let jBatches = null, jVotes = null;
   if (dir) { fs.mkdirSync(dir, { recursive: true }); jBatches = path.join(dir, `${shard}.batches.jsonl`); jVotes = path.join(dir, `${shard}.votes.jsonl`); }
@@ -241,23 +286,59 @@ export function createMiner({
   const CHECKPOINT_URL = env.L3_CHECKPOINT_URL || env.L3_ENGINE_URL || '';
   const CHECKPOINT_BOOTSTRAP = String(env.L3_CHECKPOINT_BOOTSTRAP ?? '1') !== '0';
   const CHECKPOINT_FETCH_MS = Math.max(1000, Number(env.L3_CHECKPOINT_FETCH_MS || 15000));
-  /// how a local checkpoint describes its own provenance, for the line that says why it was set aside
-  const cp0Dissents = (snap) => (snap && snap.dissents == null ? 'does not say whether it was written in agreement' : `was written with ${snap.dissents} dissent(s) on record`);
+  const cpStatsMore = { source: null, ownVerdict: null, skippedDisagreeing: 0 };
+  let sinceCp = 0, sinceBoundary = 0;   // batches applied since the last checkpoint was written or restored / since the last epoch boundary
 
+  /// Write this miner's checkpoint. `bookHash`: the commitment this miner computed for the batch it has just
+  /// applied, when that batch is an epoch boundary it AGREES with — the only kind written in the ordinary course
+  /// (see where it is called) — or null for a checkpoint of the book as it stands (not checkable against the log).
   function writeCheckpoint(bookHash) {
     if (!dir || !CHECKPOINT_EVERY) return;
     const t0 = Date.now();
     try {
-      // `dissents` is the honest label on this file. A checkpoint is SELF-checking — it carries the bookHash its
-      // own restored book must reproduce — and that is not the same as being right: a miner whose book had
-      // drifted from the venue's wrote a checkpoint of the drifted book, restored it on every restart because it
-      // passed its own check, and never asked the venue for a better one. That is how miner-1 stayed on three
-      // halted shards after the counters were fixed and a verifiable checkpoint was sitting on the engine.
       const snap = checkpoint.snapshot(state, { shard, index, epoch, prevRoot, offset, bookHash: bookHash && bookHash !== ZERO32 ? bookHash : null });
+      // `dissents` is what builds before 2026-11-29 read to decide whether to trust this file (0: use it, anything
+      // else: ask the venue first). This build does not read it — start() asks the LOG — but a fleet is rolled one
+      // machine at a time and rolled back the same way, so the label is still written, and still honest.
       snap.dissents = m.dissents;
+      // the batch it was written at, and whether that batch commits to this book: what start() checks against the log
+      snap.batchRoot = prevRoot; snap.boundary = !!(bookHash && bookHash !== ZERO32); if (BUILD) snap.build = BUILD;
       checkpoint.write(dir, shard, snap);
+      sinceCp = 0;
       cpStats.written++; cpStats.lastAt = new Date(t0).toISOString(); cpStats.lastIndex = index; cpStats.ms += Date.now() - t0;
     } catch (e) { cpStats.lastWhy = e.message; logFn(`[l3miner] ${shard}: could not write a checkpoint (${e.message})`); }
+  }
+  /**
+   * ownCheckpoint(cp) → { verdict: 'clean' | 'differs' | 'unknown', why, offset, batchRoot }
+   *
+   * Is this miner's own checkpoint the book the VENUE committed to at that batch? Asked of the log, not of the file.
+   *
+   * A checkpoint is self-checking — it carries the bookHash its restored book must reproduce — and that proves the
+   * file is intact, not that the book is right: a miner whose book had drifted wrote a checkpoint of the drifted
+   * book, restored it at every restart because it passed its own check, and never asked the venue for a better one
+   * (miner-1, three halted shards). The first answer to that was a LABEL: the file said how many dissents the miner
+   * had on record when it wrote it, and anything but 0 was "tainted". The label judges the wrong thing. One dissent
+   * a month ago taints every checkpoint for the life of the process, however right the book is today; a file from a
+   * build that wrote no label (two of the three machines, 2026-11-29) is tainted wholesale; and a book that
+   * drifted WITHOUT a dissent yet — the counters a restored checkpoint got wrong show up only at the next boundary
+   * — is labelled clean.
+   *
+   * The evidence is in the log. An epoch-boundary batch carries the sequencer's bookHash for the book as of that
+   * batch; a checkpoint written AT such a batch carries this miner's. Equal: this is the venue's book, whatever
+   * happened before or since. Different: it is not. No boundary there (a file from before this rule, or the one a
+   * boot writes of the book as it stands), no such batch in the log, or a log that cannot be read: unknown — and
+   * unknown is not clean, exactly as an unlabelled file was not. The file still RESTORES in every case (it is the
+   * fallback when the venue has nothing better); this only decides whether the venue is asked first.
+   */
+  async function ownCheckpoint(cp) {
+    let found = null;
+    try { found = await checkpoint.locateBatch(log, orders, Number(cp.index), { at: Number(cp.offset), root: HEX32.test(String(cp.batchRoot || '')) ? cp.batchRoot : null }); }
+    catch (e) { return { verdict: 'unknown', why: `the log could not be read (${e.message})` }; }
+    const b = found && String(found.batch.shard) === String(shard) ? found.batch : null;
+    if (!b) return { verdict: 'unknown', why: `the log holds no batch ${cp.index}${cp.batchRoot ? ' with the root it was written at' : ''}` };
+    if (!b.bookHash || b.bookHash === ZERO32) return { verdict: 'unknown', why: `batch ${cp.index} is not an epoch boundary, so the log does not say which book it left` };
+    if (b.bookHash !== cp.bookHash) return { verdict: 'differs', why: `batch ${cp.index} commits to ${String(b.bookHash).slice(0, 12)}…, this file holds ${String(cp.bookHash).slice(0, 12)}…` };
+    return { verdict: 'clean', why: null, offset: Number(found.offset), batchRoot: b.batchRoot };
   }
 
   /// may batch `next`'s pair be journalled? False once the shard's journal is full (or there is no journal at all).
@@ -272,9 +353,12 @@ export function createMiner({
     return true;
   };
 
-  const m = { batches: 0, votes: 0, dissents: 0, badSigs: 0, unchecked: 0, gaps: 0, replayed: 0, verifyMs: 0, applyMs: 0, commitMs: 0, rootMs: 0, orders: 0, fills: 0, lastAt: 0, lastOffset: -1, errors: 0, voteFailures: 0, voteRetried: 0, waitingForLog: false };
+  const m = { batches: 0, votes: 0, dissents: 0, badSigs: 0, unchecked: 0, gaps: 0, replayed: 0, verifyMs: 0, applyMs: 0, commitMs: 0, rootMs: 0, orders: 0, fills: 0, lastAt: 0, lastOffset: -1, errors: 0, voteFailures: 0, voteRetried: 0, waitingForLog: false,
+    ignored: 0, malformed: 0, resent: 0, resentAtBoot: 0, alreadyInLog: 0, resigned: 0, selfContradictions: 0, votesPaused: 0 };
+  const dissentsBy = {};                               // cause → count (quorum.js dissentCause), this process
   let index = -1, epoch = 0, prevRoot = ZERO32, offset = -1, stalled = null, subOrders = null, subVotes = null, started = false, stopping = false;
   let lastVote = null, lastBookHash = ZERO32, inflight = Promise.resolve(), warnedDomain = false;
+  let lastIgnored = null, lastDissent = null, contradiction = null, bootUnsent = null;
   const recent = new Map();                            // index → { batch, fills }, for challenge proofs
   const keepFills = Number(env.L3_KEEP_FILLS || 64);
 
@@ -305,65 +389,162 @@ export function createMiner({
     return { ok: true, why: null };
   }
 
+  /// A record in the orders topic that is NOT A BATCH — not an object, no index and root, or (with an allowlist)
+  /// not signed by a sequencer this miner follows — is passed over and counted. It used to STALL the shard, and a
+  /// stall was for good: `stalled` was never cleared, the fleet never restarted a shard, and a restart read the same
+  /// record again. So one record written to `orders.<shard>` by anyone who could reach the broker stopped every
+  /// miner on that shard, silently — no vote, no dissent, nothing for the engine's quorum to count.
+  /// Passing over it is safe because of what a batch IS: the sequencer's signature over a root. A record without one
+  /// commits nobody to anything; the chain goes on at the next real batch, and if a real batch is MISSING the index
+  /// gap below still stops the miner. (With no allowlist a miner cannot tell — run.mjs warns — and nothing changes.)
+  function ignore(off, why) {
+    m.ignored++; lastIgnored = { offset: Number(off), why, at: Date.now() };
+    if (m.ignored <= 5 || m.ignored % 100 === 0) logFn(`[l3miner] ${shard}: ignoring the record at offset ${off} — ${why} (${m.ignored} ignored so far; it is not a batch, so it is not applied and not voted on)`);
+  }
+  /// What would make apply() throw, found BEFORE the first op touches the book: `op N: why`, or null. A book is a
+  /// state machine with no undo, so an exception at op 7 used to leave ops 0..6 applied, the batch unvoted and the
+  /// shard stalled for good — on a half-applied book. `parsed[i]` is filled with each add's parsed order on the way.
+  function malformedOp(ops, parsed) {
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i];
+      if (!op || typeof op !== 'object') return `op ${i} is not an op`;
+      if (op.t === 'cancel') continue;
+      if (!op.order || typeof op.order !== 'object') return `op ${i} carries no order`;
+      try { parsed[i] = parseL3Order(op.order); } catch (e) { return `op ${i}: its order does not parse (${e.message})`; }
+    }
+    return null;
+  }
+
   async function handleBatch({ offset: off, value: batch }) {
     if (stopping) return;
+    if (!batch || typeof batch !== 'object') { if (!stalled) ignore(off, 'it is not a batch at all'); return; }
     if (String(batch.shard) !== String(shard)) return;                       // not ours (a shared topic)
-    if (Number(batch.index) <= index) return;                                // already applied: at-least-once
+    const bi = Number(batch.index);
+    if (Number.isInteger(bi) && bi <= index) return;                         // already applied: at-least-once
     if (stalled) return;
+    if (!Number.isInteger(bi) || bi < 0 || !HEX32.test(String(batch.batchRoot))) { ignore(off, `it carries no batch index and root (index ${JSON.stringify(batch.index)})`); return; }
+    // the sequencer's own signature over the root it claims: without it this is not a batch (see ignore())
+    if (allowSeq) {
+      const who = recoverDigestSigner(batch.batchRoot, batch.sig);
+      if (!who || !allowSeq.has(who)) { ignore(off, `batch ${bi} is not signed by a known sequencer (${who || 'no signature that recovers'})`); return; }
+    }
+    if (bootUnsent) sendBootUnsent();                                         // the log is there: what was signed and never sent goes first
     try {
-      // the sequencer's own signature over the root it claims
-      if (allowSeq) {
-        const who = recoverDigestSigner(batch.batchRoot, batch.sig);
-        if (!who || !allowSeq.has(who)) { stalled = `batch ${batch.index} is not signed by a known sequencer`; logFn(`[l3miner] ${stalled}`); return; }
-      }
-      if (index >= 0 && Number(batch.index) !== index + 1) { m.gaps++; stalled = `the log skipped from ${index} to ${batch.index}`; logFn(`[l3miner] ${stalled}`); return; }
+      // A GAP is the one thing that still stops a miner on the spot: the batch between is not in what the log
+      // delivered, so the book cannot be carried across it and every root from here on would be a guess. It is no
+      // longer for good — fleet.js re-arms a stalled shard with a backoff, and a re-armed miner reads the log again
+      // from its checkpoint (a delivery that skipped is cured by that; a log that really lost a batch stalls again,
+      // each time a little later, and says so).
+      if (index >= 0 && bi !== index + 1) { m.gaps++; stalled = `the log skipped from ${index} to ${bi}`; logFn(`[l3miner] ${shard}: ${stalled}`); return; }
       const chainOk = (batch.prevRoot || ZERO32) === prevRoot;
-
       const ops = Array.isArray(batch.ops) ? batch.ops : [];
-      const sigs = await verifyOps(ops);
+      const parsed = new Array(ops.length);
 
-      const t1 = process.hrtime.bigint();
-      let fills = [];
-      for (const op of ops) { const r = state.apply(op); if (r.fills?.length) fills.push(...r.fills); }
-      m.applyMs += Number(process.hrtime.bigint() - t1) / 1e6; m.fills += fills.length;
-      // the batch's commitment updates go to the tree now, spread over the epoch, so the boundary below is a read
-      const t1c = process.hrtime.bigint(); state.flush(); m.commitMs += Number(process.hrtime.bigint() - t1c) / 1e6;
-      if (tamper) fills = tamper(batch, fills);                               // TEST HOOK: a Byzantine miner
+      // ---- everything that can refuse the batch WITHOUT touching the book ----
+      let refused = null, ordersRoot = ZERO32;
+      if (batch.ops != null && !Array.isArray(batch.ops)) refused = 'its ops are not a list';
+      else if (!safeInt(batch.epoch) || !safeInt(batch.seqFrom) || !safeInt(batch.seqTo)) refused = `its header is not numbers (epoch ${JSON.stringify(batch.epoch)}, seq ${JSON.stringify(batch.seqFrom)}..${JSON.stringify(batch.seqTo)})`;
+      else refused = malformedOp(ops, parsed);
+      if (!refused) { try { ordersRoot = ordersRootOf(ops); } catch (e) { refused = `its ops do not hash (${e.message})`; } }
 
-      const t2 = process.hrtime.bigint();
-      const ordersRoot = ordersRootOf(ops);
-      const fillsRoot = fillsRootOf(fills);
-      const bookHash = (batch.bookHash && batch.bookHash !== ZERO32) ? state.bookHash() : ZERO32;
-      const mine = {
-        shard: String(shard), epoch: Number(batch.epoch), index: Number(batch.index),
-        seqFrom: Number(batch.seqFrom), seqTo: Number(batch.seqTo),
-        prevRoot: batch.prevRoot || ZERO32, ordersRoot, fillsRoot, bookHash,
-      };
-      const myRoot = batchRootOf(mine);
-      m.rootMs += Number(process.hrtime.bigint() - t2) / 1e6;
+      let fills = [], sigs = { ok: true, why: null }, fillsRoot, bookHash, myRoot, broke = null;
+      const ep = safeInt(batch.epoch) ? Number(batch.epoch) : 0, seqTo = safeInt(batch.seqTo) ? Number(batch.seqTo) : 0;
+      if (!refused) {
+        sigs = await verifyOps(ops);
+        const t1 = process.hrtime.bigint();
+        try { for (let i = 0; i < ops.length; i++) { const r = state.apply(ops[i], parsed[i] || null); if (r.fills?.length) fills.push(...r.fills); } }
+        catch (e) { broke = e; }                                              // past the pre-check: the BOOK failed (a native book process, an invariant)
+        m.applyMs += Number(process.hrtime.bigint() - t1) / 1e6; m.fills += fills.length;
+      }
+      if (!refused && !broke) {
+        // the batch's commitment updates go to the tree now, spread over the epoch, so the boundary below is a read
+        const t1c = process.hrtime.bigint(); state.flush(); m.commitMs += Number(process.hrtime.bigint() - t1c) / 1e6;
+        if (tamper) fills = tamper(batch, fills);                               // TEST HOOK: a Byzantine miner
+        const t2 = process.hrtime.bigint();
+        fillsRoot = fillsRootOf(fills);
+        bookHash = (batch.bookHash && batch.bookHash !== ZERO32) ? state.bookHash() : ZERO32;
+        myRoot = batchRootOf({ shard: String(shard), epoch: ep, index: bi, seqFrom: Number(batch.seqFrom), seqTo, prevRoot: batch.prevRoot || ZERO32, ordersRoot, fillsRoot, bookHash });
+        m.rootMs += Number(process.hrtime.bigint() - t2) / 1e6;
+      } else {
+        // A batch this miner cannot apply at all. It still VOTES — a signed dissent that says why — because silence
+        // is indistinguishable from a miner that is down, and a batch that makes every honest miner go silent is a
+        // batch nobody can ever point at. It has no roots of its own to offer (it matched nothing), so it repeats the
+        // sequencer's and flags the batch, exactly as it does for a forged order signature: ok:false, the roots equal.
+        // Refused before the book was touched, the miner carries on with the book as it was — every honest miner
+        // refuses the same batch the same way, so they stay in step with each other. Broken MID-batch, the book is
+        // no longer any replica's and the shard stalls after the dissent is out (fleet.js re-arms it from a checkpoint).
+        m.malformed++; fills = [];
+        fillsRoot = hex32(batch.fillsRoot); bookHash = hex32(batch.bookHash); if (refused) ordersRoot = hex32(batch.ordersRoot);
+        myRoot = batch.batchRoot;
+        sigs = { ok: false, why: `malformed batch: ${refused || `the book failed while applying it (${broke.message})`}` };
+      }
 
       const ok = myRoot === batch.batchRoot && chainOk && sigs.ok;
       const why = !sigs.ok ? sigs.why : !chainOk ? `prevRoot ${batch.prevRoot} does not follow ${prevRoot}` : myRoot !== batch.batchRoot ? 'roots differ' : null;
-      const vote = {
-        shard: String(shard), epoch: mine.epoch, index: mine.index, claimed: batch.batchRoot,
-        batchRoot: myRoot, ordersRoot, fillsRoot, bookHash, seqTo: mine.seqTo,
+      let vote = {
+        shard: String(shard), epoch: ep, index: bi, claimed: batch.batchRoot,
+        batchRoot: myRoot, ordersRoot, fillsRoot, bookHash, seqTo,
         fills: fills.length, ops: ops.length, ok, why, at: Date.now(), miner: address, sig: '0x',
       };
-      vote.sig = await signDigest(account, voteDigestOf(vote));
-      // finality on chain: an agreeing miner also signs the L3Final RollaBookL3.attest verifies. The fields it covers
-      // travel with the vote, so a reader can check the signature without the batch. A dissent signs nothing.
-      if (ok && finalDomain) {
-        vote.final = { book: finalBook, chainId: Number(dom.chainId), shardId: sid, index: mine.index, batchRoot: myRoot, prevRoot: mine.prevRoot, fillsRoot, fills: fills.length };
-        vote.finalSig = await signL3Final(account, finalDomain, vote.final);
+      // WHICH side of the batch it disagrees about, said where both sides are in hand (quorum.js dissentCause), and
+      // which build is saying it. Unsigned, like `why`: a reader that predates them ignores them.
+      const cause = ok ? null : dissentCause(vote, batch);
+      if (cause) vote.cause = cause;
+      if (BUILD) vote.build = BUILD;
+
+      // ---- SIGN ONCE (signed.js) ----
+      const digest = voteDigestOf(vote);
+      const prior = signed.get(bi);
+      let send = null, mine = true;                                           // send: what goes to the log; mine: this miner stands behind `vote`
+      if (!prior) {
+        vote.sig = await signDigest(account, digest);
+        // finality on chain: an agreeing miner also signs the L3Final RollaBookL3.attest verifies. The fields it covers
+        // travel with the vote, so a reader can check the signature without the batch. A dissent signs nothing.
+        if (ok && finalDomain) {
+          vote.final = { book: finalBook, chainId: Number(dom.chainId), shardId: sid, index: bi, batchRoot: myRoot, prevRoot: batch.prevRoot || ZERO32, fillsRoot, fills: fills.length };
+          vote.finalSig = await signFinal(account, finalDomain, vote.final);   // sign.js: the bytes of lib/desk.js's signL3Final
+        }
+        // written down BEFORE it is sent, or not sent: a vote this miner cannot remember is a vote it may sign again
+        try { signed.record(bi, digest, vote); }
+        catch (e) { m.errors++; stalled = `batch ${bi}: the vote could not be recorded (${e.message}) — it is NOT sent: a miner that votes without a record of it signs twice after a restart`; logFn(`[l3miner] ${shard}: ${stalled}`); return; }
+        send = vote;
+      } else if (prior.digest === digest) {
+        // the same answer as the one already signed: that vote goes out again, byte for byte — or nothing does, when
+        // the log is known to hold it (the boot read it there, or it is older than the outbox and was confirmed).
+        // A recorded vote that is neither held whole nor known to be in the log — what a crash between the record
+        // and the send leaves, or an older build's journal entry that the votes topic does not hold — is signed
+        // AGAIN: the same digest signs to the same bytes, so it is a copy of the one vote, and the vote gets sent.
+        if (prior.vote) { send = vote = prior.vote; m.resent++; }
+        else if (prior.inLog || bi <= signed.confirmed) m.alreadyInLog++;
+        else {
+          vote.sig = await signDigest(account, digest);
+          if (ok && finalDomain) {
+            vote.final = { book: finalBook, chainId: Number(dom.chainId), shardId: sid, index: bi, batchRoot: myRoot, prevRoot: batch.prevRoot || ZERO32, fillsRoot, fills: fills.length };
+            vote.finalSig = await signFinal(account, finalDomain, vote.final);   // sign.js: the bytes of lib/desk.js's signL3Final
+          }
+          try { signed.record(bi, digest, vote); }
+          catch (e) { m.errors++; stalled = `batch ${bi}: the vote could not be recorded (${e.message}) — it is NOT sent: a miner that votes without a record of it signs twice after a restart`; logFn(`[l3miner] ${shard}: ${stalled}`); return; }
+          send = vote; m.resigned++;
+        }
+      } else {
+        // A DIFFERENT answer from the one this miner signed for this batch. Signing it would be equivocation — two
+        // roots, one index, one key: the quorum stops counting this miner and raises a sticky fork — and it is what
+        // an honest miner did every time it healed itself. So nothing new is published. What it signed stands (it is
+        // in the log, or was resent at boot), the book carries on from what it computes NOW, and status says so.
+        mine = false; m.selfContradictions++;
+        contradiction = { index: bi, signed: prior.digest, signedRoot: prior.vote ? prior.vote.batchRoot : null, signedOk: prior.vote ? prior.vote.ok : null, now: digest, root: myRoot, ok, cause, at: Date.now() };
+        logFn(`[l3miner] SELF-CONTRADICTION on ${shard}#${bi}: this miner already signed a vote for that batch (${prior.vote ? `root ${String(prior.vote.batchRoot).slice(0, 12)}…, ok ${prior.vote.ok}` : `digest ${prior.digest.slice(0, 12)}…`}) and now computes root ${String(myRoot).slice(0, 12)}…, ok ${ok} — it publishes NOTHING new for it (a second signature for one index is equivocation). What it signed stands; ${m.selfContradictions} such batch(es) so far`);
       }
 
-      index = mine.index; prevRoot = batch.batchRoot || myRoot; epoch = mine.epoch; offset = off;
-      if (bookHash !== ZERO32) lastBookHash = bookHash;
-      m.batches++; m.lastAt = Date.now(); m.lastOffset = off;
-      if (ok) m.votes++;
+      index = bi; prevRoot = batch.batchRoot || myRoot; epoch = ep; offset = off;
+      if (bookHash !== ZERO32 && !refused && !broke) lastBookHash = bookHash;
+      m.batches++; m.lastAt = Date.now(); m.lastOffset = off; sinceCp++; sinceBoundary++;
+      if (ok) { if (mine) m.votes++; }
       else {
-        m.dissents++;
-        logFn(`[l3miner] DISSENT on ${shard}#${mine.index}: ${why}${myRoot !== batch.batchRoot ? ` (mine ${myRoot.slice(0, 12)}…, theirs ${String(batch.batchRoot).slice(0, 12)}…)` : ' (the roots agree: the batch itself is invalid)'}`);
+        if (mine) m.dissents++;
+        dissentsBy[cause] = (dissentsBy[cause] || 0) + 1;
+        lastDissent = { index: bi, cause, why, mine: { batchRoot: myRoot, ordersRoot, fillsRoot, bookHash }, theirs: { batchRoot: batch.batchRoot, ordersRoot: batch.ordersRoot, fillsRoot: batch.fillsRoot, bookHash: batch.bookHash || ZERO32 }, at: Date.now() };
+        logFn(`[l3miner] DISSENT on ${shard}#${bi} [${cause}]: ${why}${myRoot !== batch.batchRoot ? ` (mine ${myRoot.slice(0, 12)}…, theirs ${String(batch.batchRoot).slice(0, 12)}…)` : ' (the roots agree: the batch itself is invalid)'}${mine ? '' : ' — not published: it contradicts the vote already signed for this batch'}`);
         // A venue cannot produce a batch whose order hash is not the EIP-712 hash of its own order: the sequencer
         // computed that hash from that order. So the first time a miner sees one, the cause is almost certainly
         // that the miner is checking against a DIFFERENT domain — a wrong PREDICT_BOOK or CHAIN_ID — and it will
@@ -376,25 +557,37 @@ export function createMiner({
         }
       }
 
-      if (journalRoom(mine.index)) {
-        append(jBatches, { offset: off, index: mine.index, epoch: mine.epoch, root: myRoot, ok, batch });   // the miner's own copy of the log, with the root IT signed
-        append(jVotes, vote);
+      if (!broke && journalRoom(bi)) {
+        append(jBatches, { offset: off, index: bi, epoch: ep, root: myRoot, ok, batch });   // the miner's own copy of the log, with the root IT computed
+        if (!prior) append(jVotes, vote);
       }
-      recent.set(mine.index, { batch, fills });
+      recent.set(bi, { batch, fills });
       if (recent.size > keepFills) { const oldest = Math.min(...recent.keys()); recent.delete(oldest); }
-      // the book, the index, the epoch, the chain root and the log offset are all consistent at exactly this point
-      // index > 0: a checkpoint of the book at batch ZERO is worth nothing and would shadow a journal that has
-      // far more in it — the cheapest route is whichever is furthest ahead, and at index 0 that is never this.
-      if (CHECKPOINT_EVERY && index > 0 && index % CHECKPOINT_EVERY === 0) writeCheckpoint(bookHash);
-      lastVote = vote;
+      // The book, the index, the epoch, the chain root and the log offset are all consistent at exactly this point.
+      // A checkpoint is written at an EPOCH BOUNDARY THIS MINER AGREES WITH — its bookHash is the batch's — and at
+      // most once per L3_CHECKPOINT_BATCHES batches. That is what makes the file checkable later (ownCheckpoint): the
+      // log says which book that batch left. It used to be written every N batches wherever that fell (never on a
+      // boundary: 200 is not 19 mod 20) with a count of past dissents as its only provenance. And a boundary this
+      // miner DISAGREES with writes nothing: the last file that was the venue's book is worth more than a fresh one
+      // that is not, because restoring it and replaying forward is how a drifted miner gets the venue's book back.
+      if (batch.bookHash && batch.bookHash !== ZERO32) {
+        sinceBoundary = 0;
+        if (CHECKPOINT_EVERY && sinceCp >= CHECKPOINT_EVERY && !refused && !broke) {
+          if (bookHash === batch.bookHash) writeCheckpoint(bookHash); else cpStatsMore.skippedDisagreeing++;
+        }
+      } else if (CHECKPOINT_EVERY && sinceCp >= 4 * CHECKPOINT_EVERY && sinceBoundary >= sinceCp && !refused && !broke) {
+        writeCheckpoint(null);   // a venue that seals no epoch boundaries (L3_EPOCH_BATCHES=0): a checkpoint nobody can check still beats a replay
+      }
+      lastVote = mine ? vote : { index: bi, ok, why, cause, fillsRoot, batchRoot: myRoot, unpublished: true };
       // the vote joins the append pipeline: the next batch is verified while this vote is in flight (a vote
       // used to cost one log round trip per batch — on RunPod the miners fell 12 s behind a sequencer they
       // could verify 10× faster than it fed them, with the broker 100–300 ms away)
-      queueVote(vote, () => {
-        quorum && quorum.announce(batch);
+      queueVote(send, () => {
+        if (quorum) { quorum.announce(batch, { fills: broke || refused ? null : fills.length }); resumeVotes(); }
         onBatch && onBatch({ batch, vote, fills, ok });
-        onVote && onVote(vote);
+        send && onVote && onVote(send);
       });
+      if (broke) { m.errors++; stalled = `batch ${bi}: the book failed while applying it (${broke.message}) — a dissent is out; the book is no longer a replica`; logFn(`[l3miner] ${shard}: ${stalled}`); }
     } catch (e) {
       m.errors++; logFn(`[l3miner] batch ${batch?.index} failed: ${e.message}`);
       stalled = `batch ${batch?.index}: ${e.message}`;
@@ -402,7 +595,10 @@ export function createMiner({
   }
   // ------------------------------------------------------------- the vote pipeline
   /// votes go out in index order, as many per produce request as are waiting; a refusing log keeps them (in
-  /// order) and retries — the miner keeps verifying meanwhile, and its health says votes are waiting
+  /// order) and retries — the miner keeps verifying meanwhile, and its health says votes are waiting.
+  /// An entry with NO vote (a batch whose vote is already in the log, or whose answer contradicts the one signed)
+  /// rides the same queue so that its `after` — the quorum is told the batch, the hooks fire — keeps its place.
+  /// Each vote the log takes is marked in the signing record (signed.confirm): what is not marked is sent again at boot.
   const votesPending = [], votesRetry = []; let votePump = null, voteRetryTimer = null;
   function queueVote(vote, after) { votesPending.push({ vote, after }); pumpVotes(); }
   function pumpVotes() {
@@ -410,8 +606,10 @@ export function createMiner({
     return votePump;
   }
   async function sendVotes(group) {
-    if (group.length > 1 && typeof log.appendMany === 'function') await log.appendMany(votes, group.map((g) => g.vote));
-    else for (const g of group) await log.append(votes, g.vote);
+    const real = group.filter((g) => g.vote);
+    if (real.length > 1 && typeof log.appendMany === 'function') await log.appendMany(votes, real.map((g) => g.vote));
+    else for (const g of real) await log.append(votes, g.vote);
+    if (real.length) signed.confirm(Math.max(...real.map((g) => Number(g.vote.index))));
   }
   async function pumpVotesLoop() {
     while (votesPending.length) {
@@ -425,12 +623,48 @@ export function createMiner({
   async function drainVotes() {
     while (votesRetry.length) {
       const g = votesRetry[0];
-      try { await log.append(votes, g.vote); votesRetry.shift(); m.voteRetried++; runAfter(g); } catch { armVoteRetry(); return; }
+      try { if (g.vote) { await log.append(votes, g.vote); signed.confirm(Number(g.vote.index)); } votesRetry.shift(); m.voteRetried++; runAfter(g); } catch { armVoteRetry(); return; }
     }
   }
   function armVoteRetry() { if (voteRetryTimer || stopping) return; voteRetryTimer = setTimeout(() => { voteRetryTimer = null; pumpVotes(); }, 1000); voteRetryTimer.unref?.(); }
   const runAfter = (g) => { try { g.after && g.after(); } catch (e) { logFn(`[l3miner] after-vote hook failed: ${e.message}`); } };
   const votesSettled = async () => { while (votesPending.length || votePump) await (votePump || pumpVotes()); };
+  /// Votes that were signed and never confirmed in the log — a shutdown with the log refusing, an abort between the
+  /// signature and the send — go out again, oldest first, before anything new is voted on. Until 2026-11-29 they were
+  /// simply lost: journalled before the send, retried from memory, abandoned by stop(), and a journal replay does
+  /// not publish. One lost vote can leave an index below the threshold for good, and finality is in order.
+  function sendBootUnsent() {
+    const list = bootUnsent || []; bootUnsent = null;
+    if (!list.length) return;
+    m.resentAtBoot += list.length;
+    logFn(`[l3miner] ${shard}: re-sending ${list.length} vote(s) this miner signed and the log never confirmed (batches ${list[0].index}..${list[list.length - 1].index})`);
+    for (const vote of list) queueVote(vote, null);
+  }
+
+  // ------------------------------------------------------------- its own view of the votes
+  // The votes topic is read from its start at every boot (the quorum keys votes by miner, so a copy is harmless), and
+  // it holds every vote the shard ever took. A miner that is far behind — replaying a long log, or stalled — used to
+  // have its quorum keep every vote cast for batches it had not reached: one slot per batch, without limit. The
+  // quorum now refuses a vote more than its window past the head (`ahead`), and that refusal is the signal here: the
+  // reading STOPS at that offset and starts again from it once the miner's batches have come within reach. Nothing
+  // is held meanwhile, and nothing is lost — the votes are in the log.
+  let votesPaused = null;      // { offset, index }: the first vote the quorum refused as too far ahead
+  const onVoteRecord = async ({ offset: at, value }) => {
+    if (votesPaused || stopping || !quorum) return;
+    const r = await quorum.vote(value);
+    if (r && r.ahead && !votesPaused) {
+      votesPaused = { offset: Number(at), index: Number(value && value.index) }; m.votesPaused++;
+      const sub = subVotes; subVotes = null;
+      setImmediate(() => { try { sub && sub.close && sub.close(); } catch { } });    // not from inside its own handler
+    }
+  };
+  function resumeVotes() {
+    if (!votesPaused || stopping || !quorum) return;
+    if (votesPaused.index > Math.max(quorum.head, quorum.finalIndex) + Math.floor(quorum.pendingKeep / 2)) return;
+    const from = votesPaused.offset; votesPaused = null;
+    log.subscribe(votes, from, serial(onVoteRecord)).then((sub) => { if (stopping) { try { sub.close && sub.close(); } catch { } } else subVotes = sub; })
+      .catch((e) => { logFn(`[l3miner] ${shard}: could not resume reading the votes at offset ${from} (${e.message})`); votesPaused = { offset: from, index: -1 }; });
+  }
 
   /// handlers are serialised: the log may deliver quickly, but a book is a state machine and two batches must
   /// never be in flight at once
@@ -497,21 +731,40 @@ export function createMiner({
       make = await bookFactory({ env, dir, logger: logFn });
       state.close(); state = newState();
     }
+    // What this miner has signed (signed.js), before anything can be voted on. A record that cannot be opened is a
+    // miner that cannot promise to sign once: it does not start (fleet.js retries the shard on its next poll).
+    signed.open();
+    if (dir && !signed.stats().existed && jVotes && fs.existsSync(jVotes)) {
+      // the first start of this build on a volume an older one wrote: take over what THAT build signed, from its
+      // votes journal, so the rule holds across the upgrade itself — the restart that swaps the image is exactly
+      // where a miner restores a checkpoint and meets batches it has already voted on
+      const had = [];
+      eachLine(jVotes, (line) => { try { const vote = JSON.parse(line); if (vote && lower(vote.miner) === address) had.push({ vote, digest: voteDigestOf(vote) }); } catch { } });
+      const n = signed.seed(had);
+      if (n) logFn(`[l3miner] ${shard}: took over ${n} vote(s) an earlier build signed (its votes journal) into the signing record`);
+    }
+    // …and what the LOG says this key signed (signed.js catchUp): the journal above is a fast path, not an account —
+    // it stops at L3_JOURNAL_MAX_BYTES, is set aside when it does not replay, and knows nothing of what a build that
+    // was rolled back to signed. The votes topic holds all of it. Read from where the last boot's read ended; a read
+    // that cannot complete means this miner cannot promise to sign once, so it does not start (fleet.js retries).
+    const cu = await signed.catchUp(log, votes, { recover: async (vote, digest) => recoverDigestSigner(digest, vote.sig) });
+    if (cu.notSigned) logFn(`[l3miner] ${shard}: ${cu.notSigned} record(s) in the votes topic name this miner and are not signed by it — not taken for its votes`);
+    bootUnsent = signed.unsent();
+
     // A checkpoint first: it is O(resting) where the journal is O(ops) and the log is O(ops) PLUS a signature
     // check apiece. It is self-checking — the file carries the bookHash the restored book has to reproduce — and
     // a refusal is not a problem, it just means doing what we did before.
-    let cp = CHECKPOINT_EVERY && dir ? checkpoint.read(dir, shard) : null;
-    // Our own file, written while we disagreed with the venue, is the last thing to resume from: it restores the
-    // disagreement. Keep it only as the fallback if the venue has nothing we can verify.
-    // Absent counts as unknown, not as clean: files written before this field existed were written by exactly the
-    // code that could drift, and asking the venue costs one request and a verification against the log.
-    let tainted = null;
-    if (cp && !(Number(cp.dissents) === 0)) {
-      tainted = cp; cp = null;
-      const why = cp0Dissents(tainted);
-      logFn(`[l3miner] ${shard}: the local checkpoint ${why} — asking the venue for one before trusting our own`);
+    const own = CHECKPOINT_EVERY && dir ? checkpoint.read(dir, shard) : null;
+    // Our own file is used FIRST only when the log says it is the venue's book (ownCheckpoint). Anything else — it
+    // differs, or the log cannot say — and the venue is asked before our own is trusted; ours stays the fallback.
+    let cp = null, source = null;
+    if (own) {
+      const j = await ownCheckpoint(own);
+      cpStatsMore.ownVerdict = j.verdict;
+      if (j.verdict === 'clean') { cp = { ...own, offset: j.offset, prevRoot: j.batchRoot }; source = 'own'; }
+      else logFn(`[l3miner] ${shard}: the local checkpoint at batch ${own.index} is not known to be the venue's book (${j.why}) — asking the venue for one before trusting our own`);
     }
-    // No local one? Ask the venue for the book at a finalised epoch boundary, and then CHECK it: the batch it
+    // No clean local one? Ask the venue for the book at a finalised epoch boundary, and then CHECK it: the batch it
     // names is signed by the sequencer and voted on by the miners, so the log settles whether this book is the
     // one the venue agreed on. Nobody's word is taken for it — a checkpoint that does not line up is simply not
     // used, which costs a log replay and nothing else. This is what makes a BRAND-NEW miner cheap to start: it
@@ -528,33 +781,51 @@ export function createMiner({
         const canBootstrap = CHECKPOINT_BOOTSTRAP && allowSeq && (!quorum || quorum.finalIndex < 0);
         const v = await checkpoint.verifyAgainstLog(log, shard, got, { threshold, ordersTopic, votesTopic, bootstrap: canBootstrap, sequencers: allowSeq ? [...allowSeq] : null });
         if (!v.ok) throw new Error(v.why);
-        // the offset the batch ACTUALLY sits at, which is not always its index: the writer records the index
-        // because it has nothing better, and a shard whose log was ever re-appended drifts (shard 19085 is 528
-        // apart). Resuming from the recorded number would re-read or, worse, skip.
-        cp = (v.offset != null && Number.isFinite(Number(v.offset))) ? { ...got, offset: Number(v.offset) } : got;
+        // Two things are taken from the LOG and not from the file, because the log is what was verified:
+        //   the offset the batch ACTUALLY sits at, which is not always its index — the writer records the index
+        //   because it has nothing better, and a shard whose log was ever re-appended drifts (shard 19085 is 528
+        //   apart); resuming from the recorded number would re-read or, worse, skip;
+        //   the CHAIN ROOT the next batch has to name — that batch's own batchRoot. The file's `prevRoot` field was
+        //   the batch's PREVROOT in every checkpoint an engine wrote before 2026-11-29, so a miner that restored one
+        //   held the right book and still voted ok:false on the very next batch ("prevRoot … does not follow …");
+        //   two miners restoring the same boundary made that batch unfinalizable for good. Engines write the right
+        //   word now, but the one that is serving may be older than this miner, and the log cannot be.
+        cp = { ...got, offset: v.offset != null && Number.isFinite(Number(v.offset)) ? Number(v.offset) : Number(got.offset), prevRoot: v.batchRoot || got.prevRoot }; source = 'venue';
         cpStats.fetched++; cpStats.fetchMs = Date.now() - t0;
         logFn(`[l3miner] ${shard}: took a checkpoint at batch ${got.index} from ${CHECKPOINT_URL} — the log confirms its book commitment and ${v.votes} miner(s) voted for that batch`);
       } catch (e) {
         cpStats.fetchRefused++; cpStats.lastWhy = e.message;
-        logFn(`[l3miner] ${shard}: no usable checkpoint from the venue (${e.message}) — catching up from the log`);
+        logFn(`[l3miner] ${shard}: no usable checkpoint from the venue (${e.message}) — ${own ? 'falling back to the local one' : 'catching up from the log'}`);
       }
     }
-    // the venue had nothing usable: our own tainted file still beats replaying a log whose front may be gone
-    if (!cp && tainted) { cp = tainted; logFn(`[l3miner] ${shard}: the venue had nothing usable, falling back to the local checkpoint (it ${cp0Dissents(tainted)})`); }
+    // the venue had nothing usable: our own file still beats replaying a log whose front may be gone
+    if (!cp && own) { cp = own; source = 'own-unverified'; }
+    const fresh = () => { state.close(); state = newState(); index = -1; epoch = 0; prevRoot = ZERO32; offset = -1; lastBookHash = ZERO32; };
+    const restoreFrom = (snap, from) => {
+      const t0 = Date.now();
+      const got = checkpoint.restore(state, snap, { commitMode: state.commit.mode });
+      index = got.index; epoch = got.epoch; prevRoot = got.prevRoot || ZERO32; offset = got.offset;
+      lastBookHash = snap.bookHash; sinceCp = 0;
+      cpStats.loaded++; cpStatsMore.source = from;
+      logFn(`[l3miner] ${shard}: resumed from a checkpoint at batch ${index} (${from === 'venue' ? "the venue's" : from === 'own' ? 'its own, which the log confirms' : 'its own, unconfirmed'}; ${got.resting} resting, book ${String(snap.bookHash).slice(0, 12)}…) in ${Date.now() - t0} ms — no history replayed`);
+    };
     if (cp) {
-      try {
-        const t0 = Date.now();
-        const got = checkpoint.restore(state, cp, { commitMode: state.commit.mode });
-        index = got.index; epoch = got.epoch; prevRoot = got.prevRoot || ZERO32; offset = got.offset;
-        lastBookHash = cp.bookHash;
-        cpStats.loaded++;
-        logFn(`[l3miner] ${shard}: resumed from a checkpoint at batch ${index} (${got.resting} resting, book ${String(cp.bookHash).slice(0, 12)}…) in ${Date.now() - t0} ms — no history replayed`);
-      } catch (e) {
+      try { restoreFrom(cp, source); }
+      catch (e) {
         cpStats.refused++; cpStats.lastWhy = e.message;
-        logFn(`[l3miner] ${shard}: ${e.message} — ignoring the checkpoint`);
-        state.close(); state = newState();
-        index = -1; epoch = 0; prevRoot = ZERO32; offset = -1; lastBookHash = ZERO32;
-        checkpoint.remove(dir, shard);
+        logFn(`[l3miner] ${shard}: ${e.message} — ignoring the checkpoint (${source === 'venue' ? "the venue's" : 'the local one'})`);
+        fresh();
+        // WHOSE file failed decides what is deleted. This removed the LOCAL checkpoint whenever a restore threw —
+        // including when the file that failed was the VENUE's (taken while the engine's books had moved on from the
+        // batch it names, it passes the log check and fails its own). The miner then had no checkpoint at all and
+        // replayed the log from offset 0, which on a shard whose front retention has trimmed, or one that holds an
+        // abandoned branch, builds a book that is wrong for good. A venue file that fails costs nothing but itself.
+        if (source === 'venue') {
+          if (own) {
+            try { restoreFrom(own, 'own-unverified'); }
+            catch (e2) { cpStats.refused++; cpStats.lastWhy = e2.message; logFn(`[l3miner] ${shard}: ${e2.message} — ignoring the local checkpoint too`); fresh(); checkpoint.remove(dir, shard); }
+          }
+        } else checkpoint.remove(dir, shard);
       }
     }
     const r = index >= 0 ? { ok: true, replayed: 0, dissented: 0 } : replayJournal();
@@ -571,6 +842,8 @@ export function createMiner({
     // checkpoints were introduced would be the slow kind forever.
     // null, not lastBookHash: that is the last EPOCH commitment, which describes the book at the boundary and not
     // the book as it stands now. The self-check would refuse it, correctly, and the whole point would be lost.
+    // (of the book as it stands, so not one the log can vouch for: the next restart asks the venue first and falls
+    // back to this. The first epoch boundary this miner agrees with replaces it with one the log CAN vouch for.)
     if (CHECKPOINT_EVERY && index >= 0 && cpStats.loaded === 0) writeCheckpoint(null);
 
     // what this miner sees as final resumes after what it replayed: the votes topic is re-read from its start (the
@@ -591,10 +864,13 @@ export function createMiner({
     // appears, so a shard the sequencer boots a moment later is picked up and one retired for good never fires.
     subOrders = await log.subscribe(orders, from, serial(handleBatch));
     if (subOrders.waiting) { m.waitingForLog = true; logFn(`[l3miner] shard ${shard}: no log on the broker yet — waiting for it (a retired shard simply never appears)`); }
+    // what was signed and never confirmed goes out now — unless the shard has no log (retired: a vote would bring its
+    // votes topic back, empty); then it waits for the first batch, like everything else
+    else sendBootUnsent();
     // its OWN votes go in too: the agreeing set is what earns, so a miner that skipped itself could not account
     // for its own µROLLA (rewards.js), and the quorum keys votes by miner so re-reading one is harmless. A miner
     // WRITES here, so its first vote creates the topic; the subscription attaches when that happens.
-    if (quorum) subVotes = await log.subscribe(votes, 0, serial(async ({ value }) => { await quorum.vote(value); }));
+    if (quorum) subVotes = await log.subscribe(votes, 0, serial(onVoteRecord));
     return api;
   }
   async function stop() {
@@ -606,6 +882,7 @@ export function createMiner({
     try { subVotes && subVotes.close && (await subVotes.close()); } catch {}
     if (ownVerifier) { try { await v.close(); } catch {} }
     state.close();
+    signed.close();
     if (server) { try { server.close(); } catch {} }
   }
 
@@ -614,12 +891,14 @@ export function createMiner({
   const healthy = () => !stalled && m.dissents === 0 && votesRetry.length === 0 && (m.lastAt === 0 || lagSeconds() * 1000 < staleMs * 20);
   function status() {
     return {
-      shard: String(shard), miner: account.address, log: log.kind, index, epoch, offset, stalled,
+      shard: String(shard), miner: account.address, build: BUILD || null, log: log.kind, index, epoch, offset, stalled,
       resting: state.size, bookHash: lastBookHash, prevRoot, finalBook,
+      // why it dissents, by cause, and the last one with both sides; what it passed over; what it would not sign twice
+      dissentsBy: { ...dissentsBy }, lastDissent, lastIgnored, selfContradiction: contradiction, signed: signed.stats(), votesPausedAt: votesPaused,
       lagSeconds: lagSeconds(), workers: v.workers, votesPending: votesPending.length + votesRetry.length, ...m,
-      journalBytes: jBytes, journalCapped: jCapped, journalMax: JOURNAL_MAX, checkpoint: { every: CHECKPOINT_EVERY, ...cpStats },
+      journalBytes: jBytes, journalCapped: jCapped, journalMax: JOURNAL_MAX, checkpoint: { every: CHECKPOINT_EVERY, ...cpStats, ...cpStatsMore },
       perOrderMs: m.orders ? Number((m.verifyMs / m.orders).toFixed(3)) : 0,
-      lastVote: lastVote ? { index: lastVote.index, ok: lastVote.ok, why: lastVote.why || null, fillsRoot: lastVote.fillsRoot, batchRoot: lastVote.batchRoot } : null,
+      lastVote: lastVote ? { index: lastVote.index, ok: lastVote.ok, why: lastVote.why || null, cause: lastVote.cause || null, fillsRoot: lastVote.fillsRoot, batchRoot: lastVote.batchRoot, unpublished: !!lastVote.unpublished } : null,
       quorum: quorum ? quorum.status() : null,
       rewards: rewards ? { accrued: rewards.accruedOf(address).toString(), debt: rewards.debtOf(address).toString(), lifetime: rewards.state().lifetime[address] || null } : null,
       state: state.stat(),
@@ -641,6 +920,8 @@ export function createMiner({
   /// /healthz and /metrics, in the shape engine/rolla-node.mjs established
   function serve(port = Number(env.PORT || 8090), host = '0.0.0.0') {
     server = http.createServer((req, res) => {
+      // /livez: the PROCESS is up and following its log — what an orchestrator's check should ask (fleet.js says why)
+      if (req.url === '/livez') { res.writeHead(started ? 200 : 503, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ ok: started, miner: account.address, shard: String(shard), build: BUILD || null, uptime: process.uptime() })); }
       if (req.url === '/healthz') {
         const ok = healthy(); const s = status();
         res.writeHead(ok ? 200 : 503, { 'content-type': 'application/json' });
@@ -658,6 +939,10 @@ export function createMiner({
         g('fills_total', m.fills, 'fills the miner matched');
         g('gaps_total', m.gaps, 'gaps seen in the log');
         g('errors_total', m.errors, 'batches that threw');
+        g('ignored_records_total', m.ignored, 'records in the orders topic that were not a batch of an allowed sequencer');
+        g('malformed_batches_total', m.malformed, 'batches this miner could not apply and dissented on');
+        g('self_contradictions_total', m.selfContradictions, 'batches where the recomputed vote differed from the one already signed (nothing new was published)');
+        g('votes_resent_total', m.resent + m.resentAtBoot, 'votes sent again exactly as first signed');
         g('index', index, 'the last batch index applied');
         g('epoch', epoch, 'the current epoch');
         g('offset', offset, 'the last log offset applied');

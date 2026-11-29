@@ -18,7 +18,7 @@ KEY=${L3_MINER_KEY_FILE:-$HOME/.rollacoasta-keys/l3-miner-$N.key}
 # the ACTIVE RollaBookL3 (v3, since the versioned redeploy of 2026-10-04): the orders' EIP-712 domain and the L3Final book. The
 # retired rc pair (0xa1d5…4450) was the default until 2026-10-07 — a deploy without BOOK_L3= would have re-pointed the fleet to it.
 BOOK_L3=${BOOK_L3:-0xfc39ab228ec5a77e681f2fa3c9491ca07456c9bc}
-IMAGE=${IMAGE:-ghcr.io/dubthecat/rolla-miner:latest}
+IMAGE=${IMAGE:-ghcr.io/dubthecat/rolla-miner:latest}   # the build id in votes and /healthz is the tag: pin a sha
 VOLUME=minerdata
 HERE=$(cd "$(dirname "$0")" && pwd)
 : "${FLY_API_TOKEN:?export FLY_API_TOKEN=\$(cat ~/.rollacoasta-keys/fly-rollmarkets.token) first}"
@@ -38,7 +38,7 @@ fly secrets set -a "$APP" --stage L3_MINER_KEY="$(tr -d '[:space:]' < "$KEY")" >
 
 # 4. deploy: the template config, this app, the image, the book address; --ha=false = exactly one machine
 fly deploy --config "$HERE/fly.toml" --app "$APP" --image "$IMAGE" --ha=false \
-  --env PREDICT_BOOK="$BOOK_L3" --env PREDICT_BOOK_L3="$BOOK_L3"
+  --env PREDICT_BOOK="$BOOK_L3" --env PREDICT_BOOK_L3="$BOOK_L3" --env L3_BUILD="rolla-miner@${IMAGE##*:}"
 
 # 5. public addresses for /healthz (a shared IPv4 and a dedicated IPv6, both free). The first deploy tries to allocate
 # them itself and, under an org token, fails the IPv6 half ("org_slug is only supported with private_v6 type") — so

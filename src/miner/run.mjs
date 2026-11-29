@@ -39,7 +39,19 @@
 //   L3_COMMIT_NATIVE=1 keep the tree in bookd (one --journal none process; L3_NATIVE=1 implies it); L3_COMMIT_FLUSH
 //                     buffered updates that force a flush before the batch ends (default 4000)
 //   RPC / RPC2        optional: with PREDICT_DESK_V2, session-key grants are checked on chain instead of trusted
-//   PORT              /healthz and /metrics (default 8090)
+//   PORT              /livez, /healthz and /metrics (default 8090). /livez is 200 once the miner has started (the log is
+//                     connected) and is what an orchestrator's health check must ask: /healthz is the SOUNDNESS report
+//                     and answers 503 whenever a shard is halted, stalled or disagreeing — and Fly stops routing to a
+//                     machine whose check fails, which is how all three miners' /healthz became unreachable (fleet.js).
+//   L3_BUILD          the build id carried in every vote and in status (the image's commit); default <package>@<version>
+//   L3_MARKETS_STOP_AFTER  fleet mode: a shard is stopped after it is absent from this many GOOD polls in a row (3)
+//   L3_MARKETS_MAX_STARTS  fleet mode: at most this many newly listed shards are started per poll (16; 0 = no cap)
+//   L3_MARKETS_ACCEPT_UNLOADED=1  fleet mode: take a list the engine answered with `loaded: 0` (an engine with no market
+//                     cache at all); by default such an answer keeps the last good list
+//   L3_REARM_MS / L3_REARM_MAX_MS  fleet mode: a stalled shard is restarted after this long (60000), doubling to the max (3600000)
+//   L3_QUORUM_PENDING how many of the newest unfinalised batches the miner's own view of finality tracks (1024)
+//   L3_SIGNED_KEEP    how many of its newest votes the signing record keeps whole for resending (128); L3_SIGNED_FSYNC=1
+//                     fsyncs every record (signed.js)
 //   L3_LOG_BOOT_RETRY_MS  fleet mode: the wait between attempts to reach the log at boot (default 5000; the
 //                     health endpoint answers 503 meanwhile, so a broker that is down shows as such, not as a crash loop)
 //   --once            replay what is in the log, print one status line, exit 0 if healthy
@@ -47,8 +59,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createPublicClient, http as viemHttp, getAddress } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
+import { bindSigner } from './sign.js';
 import { createLog } from './log.js';
-import { createMiner } from './miner.js';
+import { createMiner, buildId } from './miner.js';
 import { createFleet, parseShards } from './fleet.js';
 import { createVerifier } from './verify.js';
 import { BOOK_DOMAIN, DESK_ABI } from '../desk.js';
@@ -64,6 +77,7 @@ if (!key) { console.error('L3_MINER_KEY required'); process.exit(1); }
 if (!shard && !FLEET) { console.error('L3_SHARD (one shard: the market id, by default), L3_SHARDS (a list) or L3_ENGINE_URL (follow the engine\'s /v1/l3/markets) required'); process.exit(1); }
 if (engineUrl && !/^https?:\/\//.test(engineUrl)) { console.error(`L3_ENGINE_URL must be http(s)://…, not ${engineUrl}`); process.exit(1); }
 const account = privateKeyToAccount(key.startsWith('0x') ? key : '0x' + key);
+bindSigner(account, key);   // sign.js: votes and L3Final through libsecp256k1 — the same bytes, ~2.5 ms less CPU a batch. The key goes nowhere else.
 const chainId = Number(env.CHAIN_ID || 46630);
 const book = env.PREDICT_BOOK || '';
 if (!/^0x[0-9a-fA-F]{40}$/.test(book)) { console.error('PREDICT_BOOK required: the RollaBook address is half of the EIP-712 domain the orders were signed under'); process.exit(1); }
@@ -72,6 +86,7 @@ const dataDir = env.DATA_DIR || path.resolve('miner-data');
 const dir = path.join(dataDir, 'l3-miner');
 fs.mkdirSync(dir, { recursive: true });
 
+const build = buildId(env);
 const log = (lvl, msg, extra = {}) => process.stdout.write(JSON.stringify({ t: new Date().toISOString(), lvl, msg, miner: account.address, ...(FLEET ? { fleet: true } : { shard: String(shard) }), ...extra }) + '\n');
 const say = (...a) => log('info', a.join(' '));
 
@@ -164,7 +179,7 @@ const mainFleet = async () => {
   const verifier = createVerifier({ domain, workers, logger: (m) => log('info', String(m)) });
   let theLog = null;
   const fleet = createFleet({
-    static: fleetShards, engineUrl: engineUrl || null, pollMs, byOutcome, address: account.address, logger: (m) => log('info', String(m)),
+    static: fleetShards, engineUrl: engineUrl || null, pollMs, byOutcome, address: account.address, build, env, logger: (m) => log('info', String(m)),
     // the journal dir, so the fleet can reclaim the journals of shards it no longer mines: nothing removed them and
     // all three machines reached 100 % of a 1 GB volume, after which every append failed with ENOSPC and no miner
     // could record what it had signed (L3_JOURNAL_RETAIN_DAYS, L3_JOURNAL_SWEEP_MS)
@@ -204,7 +219,7 @@ const mainFleet = async () => {
     }
   }
   if (stopping) return;
-  log('info', 'log connected', { kind: theLog.kind, brokers: theLog.brokers || null, verifyWorkers: verifier.workers, static: fleetShards, engine: engineUrl || null, pollMs, byOutcome, sequencers, threshold, finality: bookL3 || null });
+  log('info', 'log connected', { build, kind: theLog.kind, brokers: theLog.brokers || null, verifyWorkers: verifier.workers, static: fleetShards, engine: engineUrl || null, pollMs, byOutcome, sequencers, threshold, finality: bookL3 || null });
   await fleet.start();
   if (ONCE) {
     await new Promise((r) => setTimeout(r, Number(env.L3_ONCE_MS || 3000)));
@@ -215,8 +230,9 @@ const mainFleet = async () => {
   }
   const t = setInterval(() => {
     const s = fleet.status();
-    log(s.ok ? 'info' : 'error', 'heartbeat', { ok: s.ok, shards: s.count, listed: s.engine?.listed?.length ?? null, pollErrors: s.engine?.pollErrors ?? null,
-      detail: Object.values(s.shards).map((x) => `${x.shard}:${x.index}/${x.finalIndex ?? '-'}${x.dissents ? ' D' + x.dissents : ''}${x.stalled ? ' STALLED' : ''}`).join(' ') });
+    // D<n>: dissents, with the cause of the one it is in now; SC<n>: batches it would not sign a second answer for
+    log(s.ok ? 'info' : 'error', 'heartbeat', { ok: s.ok, build, shards: s.count, listed: s.engine?.listed?.length ?? null, pollErrors: s.engine?.pollErrors ?? null, badPolls: s.engine?.badPolls ?? null, rearms: s.rearms,
+      detail: Object.values(s.shards).map((x) => `${x.shard}:${x.index}/${x.finalIndex ?? '-'}${x.dissents ? ' D' + x.dissents + (x.cause ? '[' + x.cause + ']' : '') : ''}${x.selfContradictions ? ' SC' + x.selfContradictions : ''}${x.stalled ? ' STALLED' : ''}`).join(' ') });
   }, Number(env.L3_HEARTBEAT_MS || 60000));
   t.unref();
 };

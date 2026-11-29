@@ -267,8 +267,33 @@ test('the generator does not walk the grid for nothing: a settled book costs one
   // the other calls took the taker branch before ever reaching the grid, so they are not counted as skips:
   // what matters is that no call did the full pass, and that the gate is the reason
   assert.ok(st.gridSkips > 150, `the gate refused the pass on the calls that reached it: ${st.gridSkips}`);
-  assert.ok(st.taken > 150, `and those calls traded instead: ${st.taken}`);
+  // and the calls that had nothing to do returned nothing rather than inventing a taker: the share cap holds
+  assert.ok(st.taken <= st.makerOps + 1, `takes bounded by the maker ops at share 0.5: ${st.taken} vs ${st.makerOps}`);
   f.setFair([0.7, 0.3]);
   f.next(t + 1);
   assert.ok(f.stat().gridWalks > st.gridWalks, 'and a moved fair wakes it up again');
+});
+
+test('the taker share is a share of the FLOW, not of the call rate — so the book cannot be drained', () => {
+  // The bug this exists for: as a per-call coin flip, `takers` is a share of however fast the caller calls. At
+  // 10k calls a second that is 3.5k takers a second against makers paced by a wall clock, and the first bench run
+  // sequenced 38,025 takes against 252 quotes into a book of 15 orders on a grid of 36.
+  const f = createFlow({ market: '1', fair: [0.5, 0.5], makers: 3, levels: 3, takers: 0.35, volPerSec: 0.05,
+    requoteMs: 500, seed: 23 });
+  const rounds = roundsOf(f, 8, { per: 400, step: 1, gap: 120 });
+  const st = f.stat();
+  assert.ok(st.takerShare > 0.2 && st.takerShare < 0.5, `the share held near 0.35: ${st.takerShare}`);
+  assert.ok(st.taken < st.makerOps * 1.2, `${st.taken} takes against ${st.makerOps} maker ops`);
+  const live = rounds[rounds.length - 1].live;
+  assert.ok(live >= st.grid * 0.5, `the book stayed populated: ${live} of a ${st.grid} grid`);
+});
+
+test('a take wakes the grid, so a lifted quote is replaced without waiting for the next sync', () => {
+  const f = createFlow({ market: '1', fair: [0.5, 0.5], makers: 1, levels: 1, takers: 0.5, volPerSec: 0,
+    requoteMs: 1e9, seed: 29 });
+  roundsOf(f, 1, { per: 20, step: 1, gap: 0 });
+  let t = 1700000050000;
+  const before = f.stat();
+  for (let i = 0; i < 30; i++) { f.next(t); t += 1; }
+  assert.ok(f.stat().gridWalks > before.gridWalks, 'the take re-opened the grid gate');
 });

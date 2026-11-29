@@ -32,6 +32,7 @@ import { secp256k1 } from '@noble/curves/secp256k1';
 import { keccak_256 } from '@noble/hashes/sha3';
 import { hashTypedData } from 'viem';
 import { L3_ORDER_TYPES, parseL3Order } from '../desk.js';
+import * as K from './keccak-wasm.js';
 
 // Native bindings when they are built for this platform (both packages ship prebuilds and fall back to pure JS
 // themselves): libsecp256k1 recovery is ~160 µs against ~5.6 ms for noble, and native keccak ~5 µs against ~25.
@@ -63,13 +64,18 @@ const ORDER_TYPEHASH = keccak256(utf8('L3Order(address user,uint256 marketId,uin
 const DOMAIN_TYPEHASH = keccak256(utf8('EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)'));
 const putUint = (b, off, x) => { let v = BigInt(x); if (v < 0n) throw new Error('negative'); for (let i = 31; i >= 0; i--) { b[off + i] = Number(v & 255n); v >>= 8n; } if (v !== 0n) throw new Error('uint256 overflow'); };
 const putAddr = (b, off, a) => { const h = String(a).slice(2).toLowerCase(); if (h.length !== 40) throw new Error('address'); for (let i = 0; i < 20; i++) b[off + 12 + i] = parseInt(h.substr(i * 2, 2), 16); };
+// keyed on the values the separator is hashed from: the two strings, the chainId's uint256, the address's lowered
+// hex. A '|'-joined key was one key for { name: 'a|b', version: 'c' } and { name: 'a', version: 'b|c' }, and the
+// second domain got the first one's separator (verify-fast.test.mjs 'one separator per domain').
 const domainSeps = new Map();
 export function domainSeparator(d) {
-  const key = `${d.name}|${d.version}|${d.chainId}|${String(d.verifyingContract).toLowerCase()}`; const hit = domainSeps.get(key); if (hit) return hit;
+  const key = JSON.stringify([`${d.name}`, `${d.version}`, String(BigInt(d.chainId)), String(d.verifyingContract).toLowerCase()]); const hit = domainSeps.get(key); if (hit) return hit;
   const b = new Uint8Array(160); b.set(DOMAIN_TYPEHASH, 0); b.set(keccak256(utf8(String(d.name))), 32); b.set(keccak256(utf8(String(d.version))), 64); putUint(b, 96, d.chainId); putAddr(b, 128, d.verifyingContract);
   const v = keccak256(b); domainSeps.set(key, v); return v;
 }
-export function orderHash(domain, order) {
+/// THE REFERENCE order hash: what every deployed miner computes, quirks included (putAddr drops the first two
+/// characters whatever they are and stores a non-hex pair as 0). orderHash() below answers with the same word.
+export function orderHashRef(domain, order) {
   const o = parseL3Order(order);
   const b = new Uint8Array(416); b.set(ORDER_TYPEHASH, 0);
   putAddr(b, 32, o.user); putUint(b, 64, o.marketId); putUint(b, 96, o.outcome); putAddr(b, 128, o.token); b[191] = o.buy ? 1 : 0;
@@ -77,12 +83,65 @@ export function orderHash(domain, order) {
   const d = new Uint8Array(66); d[0] = 0x19; d[1] = 0x01; d.set(domainSeparator(domain), 2); d.set(keccak256(b), 34);
   return hex(keccak256(d));
 }
+// ---- the fast order hash -------------------------------------------------------------------------------------
+// The reference above spends 35.9 µs on a hash whose two keccaks are ~3 µs of work: seven words go through 32
+// BigInt mask-and-shift steps each, two addresses through substr/parseInt, and each keccak crosses into the binding
+// four times. Here the 416-byte struct is written straight into the WebAssembly keccak's memory (keccak-wasm.js) —
+// a word below 2^64 is one setBigUint64 — and hashed where it lies: 8–9 µs, the same word.
+//
+// Like merkle-fast.js this is a STRICT SUBSET, not a second definition: it takes an order whose two addresses are
+// 0x + 40 hex digits and whose seven amounts fit a uint256, and returns null for anything else — a non-hex address
+// (the reference hashes it with zero bytes, see putAddr), a negative or overflowing amount (the reference throws),
+// an order that is not an object. null means the reference decides, so the set of orders a miner accepts, and the
+// hash it compares with the batch's, cannot move. verify-fast.test.mjs runs both over 30,000 orders, hostile ones
+// included, and compares result for result.
+const VS = K.claim(416 + 72 + 64 + 32), V_DIG = VS + 416, V_PK = V_DIG + 72, V_OUT = V_PK + 64;
+const M64 = 0xffffffffffffffffn;
+/// a uint256 at `off` of a zeroed word, from whatever parseL3Order would hand BigInt(). false: negative or ≥ 2^256.
+function putWord(dv, off, v) {
+  const x = typeof v === 'bigint' ? v : BigInt(v);
+  if (x < 0n) return false;
+  if (x <= M64) { dv.setBigUint64(off + 24, x); return true; }
+  if (x >> 256n !== 0n) return false;
+  dv.setBigUint64(off + 24, x); dv.setBigUint64(off + 16, x >> 64n); dv.setBigUint64(off + 8, x >> 128n); dv.setBigUint64(off, x >> 192n);
+  return true;
+}
+const addrWord = (u8, off, a) => typeof a === 'string' && a.length === 42 && K.has0x(a) && K.hexInto(u8, off + 12, a, 2, 20);
+export function orderHashFast(domain, j) {
+  if (!K.WASM.ok || j === null || typeof j !== 'object') return null;
+  try {
+    const u8 = K.U8, dv = K.DV;                 // read per call: a root over a large batch may have grown the memory since
+    u8.fill(0, VS, VS + 416); u8.set(ORDER_TYPEHASH, VS);
+    if (!addrWord(u8, VS + 32, j.user) || !addrWord(u8, VS + 128, j.token)) return null;
+    // the same conversions, in parseL3Order's own words: BigInt(j.marketId), BigInt(j.outcome || 0), … BigInt(j.salt || 0)
+    if (!putWord(dv, VS + 64, j.marketId) || !putWord(dv, VS + 96, j.outcome || 0) || !putWord(dv, VS + 192, j.price) || !putWord(dv, VS + 224, j.size)
+      || !putWord(dv, VS + 256, j.deadline) || !putWord(dv, VS + 288, j.nonce) || !putWord(dv, VS + 320, j.salt || 0)) return null;
+    if (j.buy) u8[VS + 191] = 1; if (j.postOnly) u8[VS + 383] = 1; if (j.ioc) u8[VS + 415] = 1;
+    u8[V_DIG] = 0x19; u8[V_DIG + 1] = 0x01; u8.set(domainSeparator(domain), V_DIG + 2);
+    K.hash(VS, 416, V_DIG + 34); K.hash(V_DIG, 66, V_OUT);
+    return K.hexAt(V_OUT, 32);
+  } catch { return null; }                      // BigInt('1.5'), a domain with no name: the reference says how that fails
+}
+// Which implementation answers orderHash / recoverSigner / verifyOrderSync: `fast` (default) or `ref`
+// (L3_VERIFY=ref — the switch back). Read once at load, also in each verifier worker, which inherits the environment.
+const VERIFY_IMPLS = ['fast', 'ref'];
+export const VERIFY = { impl: 'fast', wasm: K.WASM.ok };
+export function setVerify(impl) {
+  if (!VERIFY_IMPLS.includes(impl)) throw new Error(`L3_VERIFY must be one of ${VERIFY_IMPLS.join(', ')} — not '${impl}'`);
+  VERIFY.impl = impl; return impl;
+}
+setVerify((typeof process !== 'undefined' && process.env && process.env.L3_VERIFY) || 'fast');
+/// the EIP-712 digest of a serialized L3 order under a domain
+export function orderHash(domain, order) {
+  if (VERIFY.impl === 'fast') { const h = orderHashFast(domain, order); if (h !== null) return h; }
+  return orderHashRef(domain, order);
+}
 /// viem's generic path, the reference the fast hash is pinned against
 export const orderHashViem = (domain, order) => hashTypedData({ domain, types: L3_ORDER_TYPES, primaryType: 'L3Order', message: parseL3Order(order) });
 
 /// recover the signer of a 65-byte (r,s,v) signature over a 32-byte digest. Lower-case address, or null when the
 /// signature is malformed, high-S, or does not recover.
-export function recoverSigner(hashHex, sigHex) {
+export function recoverSignerRef(hashHex, sigHex) {
   if (typeof hashHex !== 'string' || typeof sigHex !== 'string') return null;
   if (!/^0x[0-9a-fA-F]{64}$/.test(hashHex) || !/^0x[0-9a-fA-F]{130}$/.test(sigHex)) return null;
   const s = bytes(sigHex);
@@ -98,6 +157,33 @@ export function recoverSigner(hashHex, sigHex) {
   } catch { return null; }
 }
 
+// ---- the fast recover ----------------------------------------------------------------------------------------
+// The curve call is 92 µs and the reference wraps it in 34 µs of glue: two regexes, 97 parseInt(substr) pairs, a
+// 32-step BigInt accumulation to compare s with n/2, two fresh arrays and a keccak through the binding. This is the
+// same decision procedure, in the same order, on bytes: exact lengths and a lower-case 0x (what the regexes say),
+// strict hex digits, v ∈ {0, 1, 27, 28}, s ≠ 0 and s ≤ n/2 by a byte compare, then the SAME libsecp256k1 call —
+// which is what still refuses r = 0, r ≥ n and a point that does not exist — and the address through the WASM keccak.
+// Used only when the native binding is present; without it the reference (noble) answers.
+const R_MSG = new Uint8Array(32), R_SIG = new Uint8Array(65), R_SIG64 = R_SIG.subarray(0, 64), R_PK = new Uint8Array(65), R_PKXY = R_PK.subarray(1);
+const HALF_N = Uint8Array.from({ length: 32 }, (_, i) => Number((SECP_HALF >> BigInt(8 * (31 - i))) & 255n));
+export function recoverSignerFast(hashHex, sigHex) {
+  if (typeof hashHex !== 'string' || typeof sigHex !== 'string') return null;
+  if (hashHex.length !== 66 || sigHex.length !== 132 || hashHex.charCodeAt(0) !== 48 || hashHex.charCodeAt(1) !== 120 || sigHex.charCodeAt(0) !== 48 || sigHex.charCodeAt(1) !== 120) return null;
+  if (!K.hexInto(R_MSG, 0, hashHex, 2, 32) || !K.hexInto(R_SIG, 0, sigHex, 2, 65)) return null;
+  let v = R_SIG[64]; if (v >= 27) v -= 27;
+  if (v !== 0 && v !== 1) return null;
+  // s === 0, or s > n/2 (high S: malleable, and the chain's ECDSA.tryRecover refuses it)
+  let any = 0, cmp = 0;
+  for (let i = 0; i < 32; i++) { const b = R_SIG[32 + i]; any |= b; if (cmp === 0 && b !== HALF_N[i]) cmp = b > HALF_N[i] ? 1 : -1; }
+  if (any === 0 || cmp > 0) return null;
+  try { SECP.ecdsaRecover(R_SIG64, v, R_MSG, false, R_PK); } catch { return null; }
+  K.U8.set(R_PKXY, V_PK); K.hash(V_PK, 64, V_OUT);
+  return K.hexAt(V_OUT + 12, 20);
+}
+/// recover the signer of a 65-byte (r,s,v) signature over a 32-byte digest. Lower-case address, or null when the
+/// signature is malformed, high-S, or does not recover.
+export const recoverSigner = (hashHex, sigHex) => (VERIFY.impl === 'fast' && SECP && K.WASM.ok ? recoverSignerFast(hashHex, sigHex) : recoverSignerRef(hashHex, sigHex));
+
 /// EIP-191 ("personal_sign") over a 32-byte digest: keccak256("\x19Ethereum Signed Message:\n32" ‖ digest).
 /// Batch and vote signatures use this, not a bare digest signature, because it is what the venue already signs
 /// everywhere else (engine/settlement.js, engine/rolla-node.mjs) and what RollaQuorumVerifier checks on chain —
@@ -111,7 +197,9 @@ export function eip191Digest(digest) {
 }
 /// recover the signer of signDigest(account, digest)
 export const recoverDigestSigner = (digest, sig) => { try { return recoverSigner(eip191Digest(digest), sig); } catch { return null; } };
-/// sign a 32-byte digest the way the rest of the venue does
+/// sign a 32-byte digest the way the rest of the venue does — through the account, i.e. viem's pure-JS signer
+/// (~1 ms). The sequencer and the miner sign through sign.js, which produces the same bytes with libsecp256k1 in
+/// ~60 µs when it was given the key and falls back to exactly this.
 export const signDigest = (account, digest) => account.signMessage({ message: { raw: digest } });
 
 /// one order, in the thread that asks: { hash, signer } or null
@@ -119,6 +207,14 @@ export function verifyOrderSync(domain, item) {
   try {
     const hash = item.hash && item.trusted ? item.hash : orderHash(domain, item.order);
     const signer = recoverSigner(hash, item.signature);
+    return signer ? { hash, signer } : null;
+  } catch { return null; }
+}
+/// the same, through the reference hash and the reference recover only: what verifyOrderSync is compared with
+export function verifyOrderSyncRef(domain, item) {
+  try {
+    const hash = item.hash && item.trusted ? item.hash : orderHashRef(domain, item.order);
+    const signer = recoverSignerRef(hash, item.signature);
     return signer ? { hash, signer } : null;
   } catch { return null; }
 }

@@ -40,6 +40,8 @@
 // JSON on the wire and Solidity all speak.
 import { keccak_256 } from '@noble/hashes/sha3';
 import { createRequire } from 'node:module';
+import { ordersRootFast, fillsRootFast, restingRootFast, stats as FAST_STATS } from './merkle-fast.js';
+import { WASM as KW } from './keccak-wasm.js';
 
 export const ZERO32 = '0x' + '00'.repeat(32);
 const LEAF = 0x00, NODE = 0x01, ROOT = 0x02;
@@ -282,21 +284,56 @@ export function verifyProof(proof, root) {
 }
 
 // ------------------------------------------------------------------ the batch's commitments
-export const fillsRootOf = (fills) => merkleRoot(fills.map(fillLeaf));
-export const ordersRootOf = (ops) => merkleRoot(ops.map(orderLeaf));
+/// THE REFERENCE: a leaf per item through the packer above, the tree over them. Every deployed miner computes
+/// exactly this, so it is the definition — the fast path below is allowed to exist only because it returns the same
+/// word, and compat.test.mjs checks that against the deployed builds' own code.
+export const fillsRootRef = (fills) => merkleRoot(fills.map(fillLeaf));
+export const ordersRootRef = (ops) => merkleRoot(ops.map(orderLeaf));
+// Which implementation answers ordersRootOf / fillsRootOf:
+//   fast   (default) merkle-fast.js — preimages written straight into a WebAssembly keccak's memory, one call a
+//          batch: 30.5 → 8.7 µs per op, 21.0 → 5.0 µs per fill. It takes only well-formed inputs and returns null for
+//          anything else, and null means "ask the reference": a malformed op therefore throws the reference's error.
+//   ref    the reference only. The switch back, should a root ever be in doubt.
+//   check  both, on every call; a difference is counted, logged, and the REFERENCE's word is returned. What to run
+//          for a day before trusting `fast` on a new platform.
+// An unknown value is refused at load rather than read as a default: a typo here would otherwise silently select
+// the path the operator was trying to turn off.
+const ROOT_IMPLS = ['fast', 'ref', 'check'];
+export const ROOTS = { impl: 'fast', wasm: KW.ok, why: KW.why, mismatches: 0, lastMismatch: null, stats: FAST_STATS };
+/// select the implementation (the environment does at load; a test or a bench does it per run)
+export function setRoots(impl) {
+  if (!ROOT_IMPLS.includes(impl)) throw new Error(`L3_ROOTS must be one of ${ROOT_IMPLS.join(', ')} — not '${impl}'`);
+  ROOTS.impl = impl; return impl;
+}
+setRoots((typeof process !== 'undefined' && process.env && process.env.L3_ROOTS) || 'fast');
+function rootVia(fast, ref, items, what) {
+  if (ROOTS.impl === 'ref') return ref(items);
+  const got = fast(items);
+  if (ROOTS.impl === 'fast') return got === null ? ref(items) : got;
+  const want = ref(items);
+  if (got !== null && got !== want) {
+    ROOTS.mismatches++; ROOTS.lastMismatch = { what, n: items.length, fast: got, ref: want, at: Date.now() };
+    console.error(`[l3roots] ${what} MISMATCH over ${items.length} item(s): fast ${got} · reference ${want} — the reference is used; set L3_ROOTS=ref and report this`);
+  }
+  return want;
+}
+export const fillsRootOf = (fills) => rootVia(fillsRootFast, fillsRootRef, fills, 'fillsRoot');
+export const ordersRootOf = (ops) => rootVia(ordersRootFast, ordersRootRef, ops, 'ordersRoot');
 /// the state commitment at an epoch boundary: a root over every resting order in a canonical order
 /// (asks before bids, price ascending, then sequence number, then order hash — so two books that arrived at the
 /// same state by different routes commit to the same word). The hash is the final tiebreaker because a shard
 /// holds several books and each book numbers its own sequence, so (side, price, seq) is not unique across a
 /// shard — without it the sort would be unstable and two honest miners could commit to different roots.
 /// O(resting): docs/L3-MINERS.md §6.6 explains why this is an epoch-boundary operation and not a per-batch one.
-export function bookHashOf(orders) {
-  const rows = [...orders].sort((a, b) =>
-    (a.buy === b.buy
-      ? (a.price === b.price ? (Number(a.seq) - Number(b.seq) || (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0)) : (a.price < b.price ? -1 : 1))
-      : (a.buy ? 1 : -1)));
-  return merkleRoot(rows.map(restingLeaf));
-}
+const canonical = (orders) => [...orders].sort((a, b) =>
+  (a.buy === b.buy
+    ? (a.price === b.price ? (Number(a.seq) - Number(b.seq) || (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0)) : (a.price < b.price ? -1 : 1))
+    : (a.buy ? 1 : -1)));
+const restingRootRef = (rows) => merkleRoot(rows.map(restingLeaf));
+/// THE REFERENCE book commitment (what every deployed miner computes), and the one L3_ROOTS selects — same sort,
+/// same leaves, the fast path only hashes them without the hex
+export const bookHashRef = (orders) => restingRootRef(canonical(orders));
+export const bookHashOf = (orders) => rootVia(restingRootFast, restingRootRef, canonical(orders), 'bookHash');
 
 /// batchRoot = keccak256(abi.encode(bytes32 shardId, uint64 epoch, uint64 index, uint64 seqFrom, uint64 seqTo,
 ///                                  bytes32 prevRoot, bytes32 ordersRoot, bytes32 fillsRoot, bytes32 bookHash))

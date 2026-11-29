@@ -149,11 +149,14 @@ test('a LIVE shard is refused on every local clause, even when its market has re
     assert.deepEqual(files(logDir), [], 'with no local shard the chain alone decides');
 
     // now plant a loaded shard whose state forbids it, one clause at a time
-    const mk = (over) => ({ booting: false, deferred: [], sub: null, state: { close() {} }, closedEpoch: 0, reconcile: null,
-                            seq: { index: 10, stop: async () => {}, status: () => ({ shard: '901', index: 10, ready: true }) },
+    const mk = (over) => ({ booting: false, live: true, deferred: [], sub: null, state: { close() {} }, closedEpoch: 0, reconcile: null,
+                            seq: { index: 10, ready: true, stop: async () => {}, status: () => ({ shard: '901', index: 10, ready: true }) },
                             quorum: { status: () => ({ halted: false, forks: 0, finalIndex: 9, pending: [] }) }, ...over });
     const cases = [
       ['booting', mk({ booting: true })],
+      // a shard whose boot FAILED (its log could not be replayed): no quorum was started, so every clause below it
+      // would pass on nothing — and its log is the only record of what went wrong (boot-replay.test.mjs has the rig's)
+      ['not booted (its log was not replayed)', mk({ live: false, seq: { index: 0, ready: false, stop: async () => {}, status: () => ({ shard: '901', index: 0, ready: false }) }, quorum: { status: () => ({ halted: false, forks: 0, finalIndex: -1, pending: [] }) } })],
       ['ops not yet sequenced', mk({ deferred: [{}] })],
       ['quorum halted', mk({ quorum: { status: () => ({ halted: true, forks: 0, finalIndex: 9, pending: [] }) } })],
       ['forks outstanding', mk({ quorum: { status: () => ({ halted: false, forks: 3, finalIndex: 9, pending: [] }) } })],

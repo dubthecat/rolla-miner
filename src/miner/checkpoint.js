@@ -23,6 +23,7 @@ import path from 'node:path';
 import { writeState, readState } from '../state-file.js';
 import { ZERO32 } from './merkle.js';
 import { recoverDigestSigner } from './verify.js';
+import { rangeOf, readExact } from './log.js';
 
 export const CHECKPOINT_VERSION = 2;   // 2 carries each book's seq COUNTER; a v1 file restores it too low
 export const fileOf = (dir, shard) => path.join(dir, `${shard}.checkpoint.json`);
@@ -184,31 +185,80 @@ export function snapshotOfBooks(books, { shard, index, epoch, prevRoot, offset, 
  *
  * Indices are monotonic in a single-sequencer log, so the offset can be found by bisection: ~15 reads for 25,000
  * batches, against a replay of the whole shard. The obvious place is tried first, because it is usually right.
+ * (A log that holds an abandoned branch is NOT monotonic — that drift of 528 on 19085 is exactly one: the sequencer
+ * resumed at index 4000 after 4527. The bisection can then land on either batch of an index or on neither, so a
+ * caller checks what it is handed — its bookHash, its root — and never takes the find for proof.)
+ *
+ * READS. On a log that says where it begins and ends (log.js `range`) every read here is EXACT and the search
+ * starts at the log's real first offset: a plain read that timed out came back empty, an empty window was taken
+ * for "past the end", and the search walked away from a batch that was there — "the log has no batch N" once
+ * more, from a log that had it. A short read now throws (L3_SHORT_READ) and the caller says the log could not be
+ * read, which is the truth. A Log without `range` (a test's wrapper) is read as before.
+ * `retries` / `retryMs` / `onRetry` are readExact's: a caller for whom "could not read" costs a boot (the engine's
+ * replay base, sequencer.js baseFromCheckpoint) gives these ~16 reads the budget it gives every other page; a miner,
+ * for whom it costs a log replay, keeps none.
+ *
+ * WHICH batch of an index. `at` is an offset to try first — where the checkpoint's WRITER says the batch sits — and
+ * `root` the batchRoot the caller is looking for. On a log with an abandoned branch an index names two batches, and
+ * the one at offset == index is the abandoned one for every index the first chain reached: a checkpoint the engine
+ * wrote on the chain it is extending was matched against the OTHER batch and refused ("commits to …, the checkpoint
+ * says …") by every miner that asked. With `root`, a batch of the right index and the wrong root is not the answer:
+ * the search goes on, and failing that the log's last `scan` records are walked backwards — a checkpoint sits at the
+ * last epoch boundary, so near the tail.
  */
-export async function locateBatch(log, topic, index, { head = null } = {}) {
+export async function locateBatch(log, topic, index, { head = null, at = null, root = null, retries = 0, retryMs = 0, onRetry = null, scan = 4096 } = {}) {
   const want = Number(index);
-  const indexAt = (rows) => { const r = rows.find((x) => x.value && Number(x.value.index) === want); return r ? { batch: r.value, offset: Number(r.offset) } : null; };
-  let hi;
-  try { hi = head == null ? Number(await log.offset(topic)) : Number(head); } catch { return null; }
-  if (!Number.isFinite(hi) || hi <= 0) return null;
+  const hit = (x) => x.value && Number(x.value.index) === want && (!root || String(x.value.batchRoot) === String(root));
+  const indexAt = (rows) => { const r = rows.find(hit); return r ? { batch: r.value, offset: Number(r.offset) } : null; };
+  const exact = typeof log.range === 'function';
+  let hi, low = 0;
+  try {
+    if (exact) { const r = await rangeOf(log, topic); low = r.low; hi = head == null ? r.high : Math.min(Number(head), r.high); }
+    else hi = head == null ? Number(await log.offset(topic)) : Number(head);
+  } catch (e) { if (exact) throw e; return null; }     // a log that could not say where it ends was not read: that is not "no such batch"
+  if (!Number.isFinite(hi) || hi <= low) return null;
+  const end = hi;
+  const range = { low, high: hi };
+  const read = (from, n) => (exact ? readExact(log, topic, from, n, { range, retries, retryMs, onRetry }) : log.read(topic, from, n));
+  const short = (e) => exact && e && e.code === 'L3_SHORT_READ';
+  // 0. where the writer says it sits
+  if (at != null && Number.isInteger(Number(at)) && Number(at) >= low && Number(at) < hi) {
+    try { const got = indexAt(await read(Number(at), 1)); if (got) return got; } catch (e) { if (short(e)) throw e; }
+  }
   // 1. where it would be if nothing had ever drifted
   try {
-    const direct = await log.read(topic, Math.max(0, Math.min(want, hi - 1)), 8);
+    const direct = await read(Math.max(low, Math.min(want, hi - 1)), 8);
     const got = indexAt(direct);
     if (got) return got;
-  } catch { }
+  } catch (e) { if (short(e)) throw e; }
   // 2. bisect on the index carried by whatever sits at each offset
-  let lo = 0, steps = 0;
+  let lo = low, steps = 0;
   while (lo <= hi && steps++ < 48) {
     const mid = Math.floor((lo + hi) / 2);
     let rows = [];
-    try { rows = await log.read(topic, mid, 4); } catch { return null; }
+    try { rows = await read(mid, 4); } catch (e) { if (short(e)) throw e; return null; }
     if (!rows.length) { hi = mid - 1; continue; }          // past the end, or a gap
     const got = indexAt(rows);
     if (got) return got;
     const here = Number(rows[0].value && rows[0].value.index);
-    if (!Number.isFinite(here)) return null;
+    if (!Number.isFinite(here)) break;
     if (here < want) lo = mid + 1; else hi = mid - 1;
+  }
+  // 3. a root was asked for and the bisection did not find it: the log is not monotonic (two chains), so look where
+  //    a checkpoint's batch is — near the tail — a page at a time, backwards
+  if (root) {
+    for (let top = end, left = Math.max(0, Number(scan) || 0); top > low && left > 0;) {
+      const from = Math.max(low, top - Math.min(64, left));
+      let rows = [];
+      for (let o = from; o < top;) {              // an exact read may answer with a prefix after a retry: finish the page
+        let part; try { part = await read(o, top - o); } catch (e) { if (short(e)) throw e; return null; }
+        if (!part.length) break;
+        rows = rows.concat(part); o = Number(part[part.length - 1].offset) + 1;
+      }
+      const got = indexAt(rows);
+      if (got) return got;
+      left -= top - from; top = from;
+    }
   }
   return null;
 }
@@ -217,18 +267,30 @@ export async function verifyAgainstLog(log, shard, snap, { threshold = 2, orders
   if (!snap) return { ok: false, why: 'nothing to verify' };
   const index = Number(snap.index);
   if (!Number.isInteger(index) || index < 0) return { ok: false, why: `index ${snap.index}` };
-  // Offsets and indices coincide for a single-sequencer shard — one append per batch (sequencer.js resume()) —
-  // but the batch is matched by its own `index`, not by where it sat, so a log that ever differs is caught here
-  // rather than trusted.
+  // Offsets and indices are equal only on a log that has been sequenced once — one append per batch — and the live
+  // ones have not (sequencer.js resume(), replayLog): the batch is matched by its own `index`, not by where it
+  // sat, so a log that differs is caught here rather than trusted.
+  //
+  // And an index is not a batch either, on a log that holds two chains: the writer's own offset is tried first, and
+  // when the file names the batch it was written at (`batchRoot`, since 2026-11-29) THAT batch is looked for — the
+  // batch at offset == index is the abandoned one, and matching the engine's checkpoint against it refused every
+  // checkpoint the engine wrote on the chain it is extending. A file without `batchRoot` is matched by index alone,
+  // as before; if the batch of that index found first does not commit to the checkpoint's book, the search is NOT
+  // repeated for another (there is no root to tell them apart by) and the checkpoint is refused, as before.
   let found = null;
-  try { found = await locateBatch(log, ordersTopic(shard), index); } catch (e) { return { ok: false, why: `cannot read the log: ${e.message}` }; }
+  const root = typeof snap.batchRoot === 'string' && /^0x[0-9a-fA-F]{64}$/.test(snap.batchRoot) ? snap.batchRoot : null;
+  try { found = await locateBatch(log, ordersTopic(shard), index, { at: Number.isInteger(Number(snap.offset)) ? Number(snap.offset) : null, root }); } catch (e) { return { ok: false, why: `cannot read the log: ${e.message}` }; }
   const batch = found && String(found.batch.shard) === String(shard) ? found.batch : null;
-  if (!batch) return { ok: false, why: `the log has no batch ${index} for shard ${shard}` };
+  if (!batch) return { ok: false, why: `the log has no batch ${index}${root ? ` with root ${root.slice(0, 12)}…` : ''} for shard ${shard}` };
   if (String(batch.bookHash || '') !== String(snap.bookHash || '')) {
     return { ok: false, why: `batch ${index} commits to ${String(batch.bookHash).slice(0, 12)}…, the checkpoint says ${String(snap.bookHash).slice(0, 12)}…` };
   }
   if (!batch.bookHash || batch.bookHash === ZERO32) return { ok: false, why: `batch ${index} carries no book commitment (not an epoch boundary)` };
-  // and the quorum's own answer about that batch
+  // and the quorum's own answer about that batch. A PLAIN read, on purpose: a short one can only under-count the
+  // agreeing votes, which refuses the checkpoint (or falls to the sequencer's signature under `bootstrap`) and
+  // costs a replay — it can never accept a book the venue did not agree on. An exact read of a votes topic that
+  // holds every vote the shard ever took would turn "enough votes were read" into a refusal whenever the whole
+  // topic does not arrive inside one read window.
   let votes = [];
   try { votes = await log.read(votesTopic(shard), 0, 100000); } catch (e) { return { ok: false, why: `cannot read the votes: ${e.message}` }; }
   const agreed = new Set();

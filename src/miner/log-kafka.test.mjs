@@ -4,6 +4,8 @@
 // read(topic, 1) the last two, read(topic, n-1, 1) exactly the tail record (what the sequencer's resume() relies
 // on to continue its chain instead of forking it), read(topic, n) nothing, and offset() == 3 — each within a
 // bounded time against a broker that delays a new consumer group's first rebalance (group.initial.rebalance.delay).
+// And range() == { low: 0, high: 3 } with the EXACT reads over it (boot-replay.test.mjs pins the same wrapper with a
+// fake reader, without a broker).
 //   L3_KAFKA_BROKERS=rolla-l3-broker.fly.dev:9092 node --test engine/l3/miner/log-kafka.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -37,6 +39,19 @@ test('KafkaLog.read: offsets 0, 1 and the tail of a scratch topic on the real br
     const limited = await timed('read with a limit', () => log.read(topic, 0, 2));
     assert.deepEqual(limited.r.map((x) => x.offset), [0, 1], 'the limit is honoured');
     console.log(`  read(0) ${all.ms} ms · read(1) ${from1.ms} ms · tail ${tail.ms} ms · past-end ${past.ms} ms · limit ${limited.ms} ms`);
+    // the range, and the EXACT read the engine's boot replay and the sequencer's resume() stand on (2026-11-29: a
+    // plain read that came back short was taken for the whole page, and an index was sealed twice): every offset of
+    // [max(from, low), min(from + limit, high)) or L3_SHORT_READ — never "what arrived in time"
+    assert.deepEqual(await log.range(topic), { low: 0, high: 3 }, 'range() is the first offset held and the next to be written');
+    assert.deepEqual(await log.range(`${topic}.absent`), { low: 0, high: 0 }, 'a topic that is not there holds nothing (and is not created)');
+    const exact = await timed('exact read from 0', () => log.read(topic, 0, 10, { exact: true }));
+    assert.deepEqual(exact.r.map((x) => [x.offset, x.value.v]), [[0, 'a'], [1, 'b'], [2, 'c']]);
+    const exactTail = await timed('exact read of the tail', () => log.read(topic, n - 1, 1, { exact: true }));
+    assert.deepEqual(exactTail.r.map((x) => x.offset), [2]);
+    const exactMid = await timed('exact read with a limit', () => log.read(topic, 1, 1, { exact: true }));
+    assert.deepEqual(exactMid.r.map((x) => x.offset), [1]);
+    assert.deepEqual((await timed('exact read past the end', () => log.read(topic, n, 5, { exact: true }))).r, []);
+    console.log(`  exact: read(0) ${exact.ms} ms · tail ${exactTail.ms} ms · one ${exactMid.ms} ms`);
   } finally {
     try { await log.drop?.(topic); } catch {}
     await log.close();

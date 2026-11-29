@@ -1,28 +1,25 @@
 // engine/l3/miner/roots.js — the batch's orders root, computed off the event loop.
 //
-// This is the venue's throughput wall, measured on the production path (docs/L3-MINERS.md §6):
+// This WAS the venue's throughput wall (docs/L3-MINERS.md §6: apply 7.4 ms · ordersRoot 57.8 ms per 500-op batch),
+// and this header used to say there was nothing left to shave: "a keccak through the native binding is ~7 µs for 289
+// bytes — which IS the floor here". It was the floor of the BINDING — four N-API crossings a hash — not of the hash.
+// Re-measured 2026-11-29 (interleaved min/median, 10,000 random ops in batches of 500):
 //
-//   per 500-op batch   apply 7.4 ms · ordersRoot 57.8 ms · batchRoot 0.21 ms   →  7,652 ops/s per shard
-//   and ordersRootOf   94 % leaves, 6 % tree
+//   ordersRootRef   30.5 / 35.6 µs per op   ~3.7 µs of keccak-f, ~12 µs of crossings, ~9 µs of hex and BigInt glue
+//   ordersRootOf     8.7 / 10.3 µs per op   merkle-fast.js: preimages written into a WebAssembly keccak's memory,
+//                                           one call a batch — the same root (fast-roots.test.mjs, compat.test.mjs)
 //
-// It is not the hashing algorithm's fault and there is nothing left to shave. Each leaf is two keccaks, and a
-// keccak through the native binding is ~7 µs for 289 bytes — which IS the floor here: the raw addon calls cost
-// 7.17 µs against the package wrapper's 7.01, a fresh instance 17.7, and pure-JS noble 77. Four N-API crossings
-// per hash, ~4 µs of them fixed cost. The packer and the hex round trips were already squeezed (41.97 → 38.21 µs
-// a leaf).
+// So a 500-op root is ~4.4 ms inline, and that is what this pool's inline path now costs. The pool itself is
+// unchanged and still off by default: its workers build the REFERENCE leaves (orderLeaf) and the tree is built here
+// over what they return, which is the same root by construction. It was worth its hand-off (structuredClone of 500
+// ops: 1.78 ms) against 15–19 ms of hashing; against 4.4 ms it mostly is not, and `L3_ROOT_WORKERS=0` is the
+// setting to keep unless the event loop, not the CPU, is what is short. What still happens on ONE event loop is
+// everything else — the engine sequences every shard in a single process — and that, not the root, is the venue-wide
+// ceiling now.
 //
-// What is left is that it all happens on ONE event loop. The engine sequences every shard in a single process, so
-// a 19.6 ms root is 19.6 ms during which no other shard is sequenced, no order is accepted and no route answers —
-// which is why the venue-wide ceiling is ~7,600 orders/s and not 7,652 × 73 shards.
-//
-// The leaves are embarrassingly parallel: a batch's ops are fixed the moment it closes, and `orderLeaf` is pure.
-// So the leaves go to workers and the tree — 6 %, and inherently a reduction — stays here. The hand-off is cheap
-// enough to be worth it: structuredClone of 500 ops is 1.78 ms against 19.6 ms of hashing, and the log append
-// already pays a comparable 1.94 ms to JSON.stringify the same batch.
-//
-// `L3_ROOT_WORKERS=0` (the default) computes inline, exactly as before. Below `L3_ROOT_MIN_OPS` it also computes
-// inline, because for a small batch the hand-off is the whole cost. A worker that dies is not fatal: that batch's
-// root is computed inline and the pool carries on, because a sequencer that cannot seal is worse than a slow one.
+// `L3_ROOT_WORKERS=0` (the default) computes inline. Below `L3_ROOT_MIN_OPS` it also computes inline, because for a
+// small batch the hand-off is the whole cost. A worker that dies is not fatal: that batch's root is computed inline
+// and the pool carries on, because a sequencer that cannot seal is worse than a slow one.
 import { isMainThread, parentPort, workerData, Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import { orderLeaf, ordersRootOf, merkleRoot } from './merkle.js';

@@ -31,15 +31,20 @@ primary_region = "ams"
   L3_THRESHOLD = "2"
   # shared-cpu-2x: one verification worker thread beside the main thread
   L3_VERIFY_WORKERS = "1"
+  # Node's default heap limit is about half of RAM; the quorum is now bounded (L3_QUORUM_PENDING, 1024 per shard), so
+  # give the heap most of the 1 GB instead of aborting at ~512 MB (exit 134, four times between 11-27 and 11-29)
+  NODE_OPTIONS = "--max-old-space-size=768"
   # L3_COMMIT is left at its default (bookhash): it must equal the engine's, and the engine runs the default
 
 [mounts]
   source = "minerdata"
   destination = "/data"
 
-# /healthz (200 while every shard is sound, 503 on a stall, a dissent or a vote backlog) and /metrics, public over HTTPS at
-# https://rollmarkets-miner-N.fly.dev/ — read-only, no secrets. The machine never stops: a miner that is off is a miner that
-# does not vote.
+# /livez (200 once the process is up and its log is connected) is the platform's check. /healthz is the soundness REPORT
+# (503 on a stall, a dissent or a vote backlog): it used to be the check, and Fly's proxy stops routing to a machine whose
+# check fails — so the moment any shard was unhealthy, /healthz and /metrics of all three miners hung for everyone, which
+# is how 14 halted shards went unseen (2026-11-29). Both are public over HTTPS at https://rollmarkets-miner-N.fly.dev/,
+# read-only, no secrets. The machine never stops: a miner that is off is a miner that does not vote.
 [http_service]
   internal_port = 8080
   force_https = true
@@ -51,7 +56,7 @@ primary_region = "ams"
     timeout = "5s"
     grace_period = "60s"
     method = "GET"
-    path = "/healthz"
+    path = "/livez"
 
 [[vm]]
   size = "shared-cpu-2x"

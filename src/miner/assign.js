@@ -32,6 +32,19 @@
 // where the fleet is big enough to afford it. Per-miner load is R·S/N, which still falls as N grows, while the
 // order statistic stays strong. Six miners could not afford R=3 with T=2; twelve can afford R=4 or 5 and get both.
 //
+// THE RULE HELD, measured 2026-11-25 — seven miners, 19 live markets, threshold 2, one miner killed 240 s in:
+//
+//   A: R=7 (every miner every shard)   9,522/s   backlog 153 -> 1,029 CLIMBING   p50 122 ms - 29.9 s
+//   B: R=4 (shards divided)           12,503/s   backlog  38 ->    50 flat       p50 157 - 234 ms
+//
+// 1.31x the sustained rate, against 1.75x of theoretical ceiling from 7x -> 4x verification. The rate is not
+// the important column: arm A's backlog grew sevenfold over the arm, so it was not sustaining 9,522/s, it was
+// falling behind at it. Arm B held flat, at a p50 that is Hyperliquid's median. Both survived the kill with
+// zero forks and zero dissents. Placement came out 12/9/8/12/12/12/11 against an ideal of 10.9.
+//
+// The 6-miner failure above was therefore the order statistic being too thin, not an argument against
+// dividing. R >= T+2 is the line, and it is now a measured one.
+//
 // The assignment is rendezvous hashing (highest random weight): score every miner for a shard with
 // keccak256(shard ‖ miner) and take the top R. That gives four properties this needs and a coordinator cannot:
 //

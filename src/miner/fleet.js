@@ -14,6 +14,19 @@
 // miner stopped, journal kept. A poll that fails changes nothing — the last answer stands — because a flapping
 // engine must not take the miners off a shard that is still being sequenced.
 //
+// And neither does a poll that ANSWERS with a list that is not one (2026-11-28). The fleet obeyed whatever came back
+// with HTTP 200, and a booting engine answers twice wrongly before it answers rightly: first with the few books it
+// has loaded so far — live shards were STOPPED — and then, while its market cache is still loading (`loaded: 0`),
+// with every book it has ever held, unfiltered — hundreds of dead shards were STARTED, each replaying its history
+// and re-reading its votes. Miner 1 logged 5,516 starts and 5,400 stops in 36 hours. So: an answer that is empty, or
+// was taken with the cache unloaded, keeps the last good list; a shard is stopped only after it has been absent from
+// `stopAfter` (3) GOOD polls in a row; and one poll starts at most `maxStarts` (16) new shards.
+//
+// A STALLED shard is re-armed (2026-11-29). A miner stalls on a gap in the log's index chain and stops applying
+// batches; nothing ever started it again, so one delivery that skipped cost the shard its miner until the machine
+// was restarted. The fleet now stops and restarts a stalled shard's miner — it resumes from its checkpoint and reads
+// the log again — after `rearmMs` (60 s), doubling to `rearmMaxMs` (1 h) for as long as it keeps stalling.
+//
 // Every miner shares the process's one log connection and ONE signature verifier (the orders of every shard are
 // signed under the same book domain), so N shards cost N books and 2N log subscriptions, not N worker pools.
 //
@@ -21,6 +34,15 @@
 // uses, with a `shard` label per series. Health is strict about what matters and lenient about what does not: a
 // stalled miner, a dissent, or votes the log refuses is 503; an idle shard (no batch for an hour) is fine — the
 // engine simply has nothing to sequence there.
+//
+// /livez IS WHAT AN ORCHESTRATOR'S CHECK MUST ASK; /healthz IS FOR PEOPLE AND ALERTS. /healthz is the SOUNDNESS
+// report, and 503 is its honest answer whenever one shard is halted, stalled or disagreeing. Fly's proxy stops
+// routing to a machine whose service check fails — so with the check on /healthz (infra/miner/fly.toml in the miner
+// repo, as deployed until 2026-11-29) the moment a shard went unsound the report that says WHICH shard, and /metrics
+// with it, became unreachable from outside: all three miners' /healthz timed out for days while the processes were
+// up, voting, and answering 503 to a check nobody could read. A fleet with an unsound shard is not a dead machine,
+// and restarting or unrouting it fixes nothing. /livez answers 200 once the fleet has started (which run.mjs does
+// only after the log is connected) and says nothing about soundness; point `[[http_service.checks]] path` at it.
 import http from 'node:http';
 import { shardsFor } from './assign.js';
 import fs from 'node:fs';
@@ -53,12 +75,28 @@ export function shardsOfMarkets(markets, { byOutcome = false } = {}) {
  *   fetchImpl        fetch (tests inject one)
  *   address          the miner's address, for /healthz and the metric labels
  */
-export function createFleet({ newMiner, static: staticShards = [], engineUrl = null, pollMs = 60000, byOutcome = false, fetchImpl = globalThis.fetch, logger: logFn = console.log, address = '', pollTimeoutMs = 15000, journalDir = null, journalRetainDays = 7, journalSweepMs = 6 * 3600000, now = Date.now, env = process.env } = {}) {
+export function createFleet({ newMiner, static: staticShards = [], engineUrl = null, pollMs = 60000, byOutcome = false, fetchImpl = globalThis.fetch, logger: logFn = console.log, address = '', pollTimeoutMs = 15000, journalDir = null, journalRetainDays = 7, journalSweepMs = 6 * 3600000, now = Date.now, env = process.env,
+  build = null, stopAfter = null, maxStarts = null, acceptUnloaded = null, rearmMs = null, rearmMaxMs = null, rearmCheckMs = null, signedRetainDays = null } = {}) {
   if (typeof newMiner !== 'function') throw new Error('a fleet needs newMiner(shard)');
+  // a shard leaves only after this many GOOD polls in a row without it (L3_MARKETS_STOP_AFTER), and one poll starts at
+  // most this many new engine-listed shards (L3_MARKETS_MAX_STARTS; 0: no cap) — see the header for what both stop
+  const STOP_AFTER = Math.max(1, Number(stopAfter ?? env.L3_MARKETS_STOP_AFTER ?? 3) || 3);
+  const MAX_STARTS = Math.max(0, Number(maxStarts ?? env.L3_MARKETS_MAX_STARTS ?? 16) || 0);
+  // an engine with no market cache at all (a dev engine without the keeper) answers `loaded: 0` for ever: say so here
+  const ACCEPT_UNLOADED = acceptUnloaded != null ? !!acceptUnloaded : String(env.L3_MARKETS_ACCEPT_UNLOADED ?? '0') === '1';
+  const REARM_MS = Math.max(1, Number(rearmMs ?? env.L3_REARM_MS ?? 60000) || 60000);
+  const REARM_MAX = Math.max(REARM_MS, Number(rearmMaxMs ?? env.L3_REARM_MAX_MS ?? 3600000) || 3600000);
+  const REARM_CHECK = Math.max(1, Number(rearmCheckMs ?? env.L3_REARM_CHECK_MS ?? 15000) || 15000);
+  // the signing record of a shard no longer mined outlives its journal: it is 33 bytes a batch, and it is the one
+  // file whose loss can make an honest miner sign twice if the shard is ever listed again
+  const SIGNED_RETAIN_DAYS = Math.max(journalRetainDays, Number(signedRetainDays ?? env.L3_SIGNED_RETAIN_DAYS ?? 30) || 0);
+  const missing = new Map();      // an engine-listed shard that is running → how many good polls in a row have not listed it
+  const rearms = new Map();       // shard → { n, nextAt, lastAt, lastWhy }: the re-arming of a stalled shard
   const url = engineUrl ? String(engineUrl).replace(/\/+$/, '') : null;
   const fixed = parseShards(staticShards.join ? staticShards.join(',') : staticShards);
   const miners = new Map();       // shard → { miner, since, source: 'static' | 'engine' }
-  const stats = { polls: 0, pollErrors: 0, lastPoll: 0, lastPollOk: 0, lastPollError: null, listed: [], started: 0, stopped: 0, startFailures: 0, reconciles: 0 };
+  const stats = { polls: 0, pollErrors: 0, lastPoll: 0, lastPollOk: 0, lastPollError: null, listed: [], started: 0, stopped: 0, startFailures: 0, reconciles: 0,
+    goodPolls: 0, lastGoodPoll: 0, badPolls: 0, lastBadPoll: null, startsDeferred: 0, rearms: 0 };
   // The journal sweep. A miner writes `<shard>.batches.jsonl` and `<shard>.votes.jsonl` for every shard it mines and
   // nothing ever removed them: 458 files holding 958 MB on a 1 GB volume by 2026-11-11, oldest from 2026-10-04, and
   // all three machines of the fleet at 100 % — so every journal append failed with ENOSPC and no miner could record
@@ -86,7 +124,9 @@ export function createFleet({ newMiner, static: staticShards = [], engineUrl = n
     let removed = 0, freed = 0, kept = 0;
     try {
       for (const f of fs.readdirSync(journalDir)) {
-        const m = /^(.+?)\.(batches|votes)\.jsonl(\..*)?$/.exec(f); if (!m) continue;
+        // every file a miner keeps per shard, not only the two journals: the checkpoint (and its .bak) and the signing
+        // record were never matched, so a shard that left kept them for good — small, and without limit
+        const m = /^(.+?)\.(batches|votes)\.jsonl(\..*)?$/.exec(f) || /^(.+?)\.(checkpoint)\.json(\.bak)?$/.exec(f) || /^(.+?)\.(signed)-[0-9a-f]{8}\.(?:bin|jsonl)(\.tmp)?$/.exec(f); if (!m) continue;
         const shard = m[1];
         // A `.corrupt.` copy is a journal a miner set aside after a failed replay. Nothing ever reads one again, so
         // it is judged on age alone — the mined/not-mined test does not protect it, and the hot shards each kept one
@@ -95,7 +135,7 @@ export function createFleet({ newMiner, static: staticShards = [], engineUrl = n
         if (!forensic && keep.has(shard)) { kept++; continue; }     // mined, or about to be: its journal is live
         const full = path.join(journalDir, f);
         let st; try { st = fs.statSync(full); } catch { continue; }
-        if (st.mtimeMs > cutoff) { kept++; continue; }              // dropped only recently: it may be re-listed
+        if (st.mtimeMs > (m[2] === 'signed' ? t0 - SIGNED_RETAIN_DAYS * 86400000 : cutoff)) { kept++; continue; }   // dropped only recently: it may be re-listed
         try { fs.unlinkSync(full); removed++; freed += st.size; } catch { }
       }
     } catch (e) { jstats.error = e.message; logFn(`[l3fleet] journal sweep failed: ${e.message}`); return jstats; }
@@ -104,7 +144,7 @@ export function createFleet({ newMiner, static: staticShards = [], engineUrl = n
     if (removed) logFn(`[l3fleet] journal sweep: ${removed} file(s) of unmined shards older than ${journalRetainDays} d removed, ${Math.round(freed / 1e6)} MB freed, ${kept} kept`);
     return jstats;
   }
-  let timer = null, jtimer = null, stopping = false, started = false, chain = Promise.resolve(), ready = false;
+  let timer = null, jtimer = null, rtimer = null, stopping = false, started = false, chain = Promise.resolve(), ready = false;
   // Dividing the shards between the fleet's miners instead of giving every shard to every miner. Off by default:
   // turning it on changes nothing until the roster is bigger than the replication factor (with three miners and
   // R=3 the assignment is "everyone runs everything", which is exactly today), and it is the engine that publishes
@@ -113,7 +153,8 @@ export function createFleet({ newMiner, static: staticShards = [], engineUrl = n
   const REPLICAS = Math.max(1, Number(env.L3_SHARD_REPLICAS || 3));
   const astats = { on: ASSIGN, replicas: REPLICAS, roster: 0, everyone: null, mine: 0, held: [], under: 0, lastAt: 0 };
 
-  /// the shards wanted right now: the static list plus whatever the engine lists (or last listed, on a failed poll)
+  /// the shards wanted right now: the static list plus the engine's last GOOD list, plus what is running and has not
+  /// yet been absent from enough good polls to be let go
   async function wanted() {
     const set = new Set(fixed);
     if (url) {
@@ -122,16 +163,32 @@ export function createFleet({ newMiner, static: staticShards = [], engineUrl = n
         const r = await fetchImpl(`${url}/v1/l3/markets`, { signal: AbortSignal.timeout(pollTimeoutMs), headers: { accept: 'application/json' } });
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         const d = await r.json();
-        stats.listed = shardsOfMarkets(d?.markets, { byOutcome });
-        stats.roster = Array.isArray(d?.miners) ? d.miners.map((a) => String(a).toLowerCase()).filter(Boolean) : [];
-        if (Number(d?.replicas) > 0) astats.replicas = Math.max(1, Number(d.replicas));
-        stats.lastPollOk = Date.now(); stats.lastPollError = null;
+        stats.lastPollOk = Date.now(); stats.lastPollError = null;      // the engine ANSWERED; whether with a list is next
+        const listed = shardsOfMarkets(d?.markets, { byOutcome });
+        // `loaded` is how many markets the engine's keeper has read (engine/l3/mineable.js): 0 means the cache is
+        // still loading and NOTHING was filtered — the answer is every book the engine holds, or however few it has
+        // restored so far. An engine that does not send the field (one older than it) is taken at its word.
+        const bad = !Array.isArray(d?.markets) ? 'it carries no markets list' : !listed.length ? 'its list is empty'
+          : (Number(d.loaded) === 0 && d.loaded != null && !ACCEPT_UNLOADED) ? `it was taken while the engine's market cache was still loading (loaded: 0, ${listed.length} shard(s) unfiltered)` : null;
+        if (bad) {
+          stats.badPolls++; stats.lastBadPoll = { at: Date.now(), why: bad, listed: listed.length };
+          logFn(`[l3fleet] ${url}/v1/l3/markets answered, but ${bad} — keeping the last good list (${stats.listed.length} shard(s)${stats.lastGoodPoll ? '' : '; there has been none yet'})`);
+        } else {
+          stats.listed = listed; stats.goodPolls++; stats.lastGoodPoll = Date.now();
+          stats.roster = Array.isArray(d?.miners) ? d.miners.map((a) => String(a).toLowerCase()).filter(Boolean) : [];
+          if (Number(d?.replicas) > 0) astats.replicas = Math.max(1, Number(d.replicas));
+          // absence is counted against GOOD polls only, and one sighting clears it
+          const here = new Set(listed);
+          for (const [shard, e] of miners) { if (e.source !== 'engine') continue; if (here.has(shard)) missing.delete(shard); else missing.set(shard, (missing.get(shard) || 0) + 1); }
+        }
       } catch (e) {
         stats.pollErrors++; stats.lastPollError = e?.message || String(e);
         logFn(`[l3fleet] ${url}/v1/l3/markets: ${stats.lastPollError} — keeping the last answer (${stats.listed.length} shard(s))`);
       }
       stats.lastPoll = Date.now();
       for (const s of stats.listed) set.add(s);
+      // still running, not listed, and not yet absent long enough: it stays
+      for (const [shard, e] of miners) if (e.source === 'engine' && !set.has(shard) && (missing.get(shard) || 0) < STOP_AFTER) set.add(shard);
     }
     if (!ASSIGN) return set;
     // Our slice of them. `fixed` (L3_SHARDS) is never divided: a shard named explicitly is one this operator asked
@@ -169,7 +226,7 @@ export function createFleet({ newMiner, static: staticShards = [], engineUrl = n
   }
   async function stopShard(shard, why) {
     const e = miners.get(shard); if (!e) return;
-    miners.delete(shard);
+    miners.delete(shard); missing.delete(shard);
     try { await e.miner.stop(); } catch (err) { logFn(`[l3fleet] ${shard}: stop failed (${err?.message || err})`); }
     stats.stopped++;
     logFn(`[l3fleet] stopped ${shard} (${why}) · ${miners.size} shard(s)`);
@@ -188,10 +245,49 @@ export function createFleet({ newMiner, static: staticShards = [], engineUrl = n
       // truncated journals, then 2,811 forks. The first successful poll is the earliest moment the keep set is
       // known, and that is the moment the space is needed.
       if (journalDir && !jstats.sweeps) sweepJournals();
-      for (const s of set) if (!miners.has(s)) await startShard(s, fixed.includes(s) ? 'static' : 'engine');
-      for (const s of [...miners.keys()]) if (!set.has(s)) await stopShard(s, 'no longer listed by the engine');
+      let starts = 0, deferred = 0;
+      for (const s of set) {
+        if (miners.has(s)) continue;
+        const source = fixed.includes(s) ? 'static' : 'engine';
+        // a shard named in L3_SHARDS is the operator's word and is never held back; the engine's list is capped per poll
+        if (source === 'engine' && MAX_STARTS && starts >= MAX_STARTS) { deferred++; continue; }
+        if (source === 'engine') starts++;
+        await startShard(s, source);
+        if (stopping) return;
+      }
+      if (deferred) { stats.startsDeferred += deferred; logFn(`[l3fleet] ${starts} shard(s) started this poll (L3_MARKETS_MAX_STARTS ${MAX_STARTS}); ${deferred} more wait for the next`); }
+      for (const s of [...miners.keys()]) if (!set.has(s)) { await stopShard(s, `not listed by the engine in ${STOP_AFTER} good poll(s) running`); rearms.delete(s); }
       ready = true;
     }).catch((e) => logFn(`[l3fleet] reconcile failed: ${e?.message || e}`));
+    return chain;
+  }
+
+  /// How long a shard that has stalled `n` times waits before it is started again.
+  const rearmWait = (n) => Math.min(REARM_MAX, REARM_MS * 2 ** Math.min(20, Math.max(0, n)));
+  /// one pass over the miners: a stalled one whose wait is over is stopped and started again (see the header).
+  /// Serialised with reconcile() on the same chain: a shard is never being re-armed and reconciled at once.
+  function rearmPass() {
+    chain = chain.then(async () => {
+      if (stopping) return;
+      for (const [shard, e] of [...miners]) {
+        const why = e.miner.stalled || null;
+        let r = rearms.get(shard);
+        if (!why) {
+          // it ran clean for longer than it last waited: the next stall starts the backoff over
+          if (r && r.lastAt && now() - r.lastAt > Math.max(600000, 2 * rearmWait(r.n))) rearms.delete(shard);
+          else if (r) r.nextAt = 0;
+          continue;
+        }
+        if (!r) { r = { n: 0, nextAt: 0, lastAt: 0, lastWhy: null }; rearms.set(shard, r); }
+        if (!r.nextAt) { r.nextAt = now() + rearmWait(r.n); r.lastWhy = why; logFn(`[l3fleet] ${shard} is stalled (${why}) — re-arming it in ${Math.ceil(rearmWait(r.n) / 1000)} s (attempt ${r.n + 1})`); continue; }
+        if (now() < r.nextAt) continue;
+        r.n++; r.nextAt = 0; r.lastAt = now(); r.lastWhy = why; stats.rearms++;
+        const source = e.source;
+        await stopShard(shard, `stalled: ${why} — re-arming`);
+        if (stopping) return;
+        await startShard(shard, source);          // a start that fails leaves the shard for the next reconcile to start
+      }
+    }).catch((e) => logFn(`[l3fleet] re-arm pass failed: ${e?.message || e}`));
     return chain;
   }
 
@@ -203,6 +299,8 @@ export function createFleet({ newMiner, static: staticShards = [], engineUrl = n
     if (journalDir && journalSweepMs > 0) { jtimer = setInterval(sweepJournals, journalSweepMs); jtimer.unref?.(); }
     await reconcile();
     if (url && pollMs > 0) { timer = setInterval(() => { reconcile(); }, pollMs); timer.unref?.(); }
+    // its own timer: a fleet with only static shards never reconciles again, and its shards stall like any other
+    rtimer = setInterval(() => { rearmPass(); }, REARM_CHECK); rtimer.unref?.();
     if (journalDir) sweepJournals();
     return api;
   }
@@ -210,6 +308,7 @@ export function createFleet({ newMiner, static: staticShards = [], engineUrl = n
     stopping = true;
     if (timer) { clearInterval(timer); timer = null; }
     if (jtimer) { clearInterval(jtimer); jtimer = null; }
+    if (rtimer) { clearInterval(rtimer); rtimer = null; }
     try { await chain; } catch {}
     for (const s of [...miners.keys()]) await stopShard(s, 'shutting down');
     if (server) { try { server.close(); } catch {} server = null; }
@@ -234,9 +333,21 @@ export function createFleet({ newMiner, static: staticShards = [], engineUrl = n
     // the miner's own words, not a guess: a vote's `why` distinguishes a signature or domain problem from a
     // genuine disagreement about the book, and those want opposite remedies
     const why = s.lastVote && s.lastVote.ok === false ? String(s.lastVote.why || 'no reason recorded') : null;
+    // and WHICH side of the batch: ordersRoot (other op bytes, another build), fillsRoot (the book or a counter
+    // drifted), bookHash (the resting set or the commitment mode, at a boundary), prevRoot (a checkpoint, a spliced
+    // log), signature, malformed — classified at the miner, where its roots and the sequencer's are both in hand
+    const cause = s.lastVote && s.lastVote.ok === false ? (s.lastVote.cause || null) : null;
+    const r = rearms.get(shard) || null;
     const q = halted && e.miner.quorum ? e.miner.quorum.status() : null;
     const fork = q && q.lastFork ? { index: q.lastFork.index, sticky: !!q.lastFork.sticky, forks: q.forks } : null;
-    return { shard, ok, source: e.source, since: e.since, index: s.index, epoch: s.epoch, offset: s.offset, stalled: s.stalled, batches: s.batches, votes: s.votes, dissents: s.dissents, disagreeing, why, fork,
+    return { shard, ok, source: e.source, since: e.since, index: s.index, epoch: s.epoch, offset: s.offset, stalled: s.stalled, batches: s.batches, votes: s.votes, dissents: s.dissents, disagreeing, why, cause, fork,
+             dissentsBy: s.dissentsBy || {}, lastDissent: s.lastDissent || null,
+             // what it passed over (records that were not a batch), what it would not sign twice, and its re-arming
+             ignored: s.ignored || 0, lastIgnored: s.lastIgnored || null, malformed: s.malformed || 0,
+             selfContradictions: s.selfContradictions || 0, selfContradiction: s.selfContradiction ? { state: 'self-contradiction', ...s.selfContradiction } : null,
+             resent: (s.resent || 0) + (s.resentAtBoot || 0), unsent: s.signed ? s.signed.unsent : null,
+             rearms: r ? r.n : 0, nextRearmAt: r && r.nextAt ? new Date(r.nextAt).toISOString() : null, missingPolls: missing.get(shard) || 0,
+             checkpoint: s.checkpoint ? { source: s.checkpoint.source, ownVerdict: s.checkpoint.ownVerdict, lastIndex: s.checkpoint.lastIndex } : null,
              resting: s.resting, lagSeconds: s.lagSeconds, votesPending: s.votesPending, voteBacklog, journalBytes: s.journalBytes ?? null, journalCapped: s.journalCapped ?? null,
              finalIndex: e.miner.quorum ? e.miner.quorum.finalIndex : null, halted, errors: s.errors };
   }
@@ -250,11 +361,15 @@ export function createFleet({ newMiner, static: staticShards = [], engineUrl = n
     const up = started && (!url || stats.lastPollOk > 0);
     const shards = {}; let ok = up;
     for (const [shard, e] of miners) { const st = shardStatus(shard, e); shards[shard] = st; if (!st.ok) ok = false; }
-    return { ok, starting: up && !ready, miner: address, shards, count: miners.size, static: fixed, assign: { ...astats }, engine: url ? { url, listed: stats.listed, lastPoll: stats.lastPoll, lastPollOk: stats.lastPollOk, polls: stats.polls, pollErrors: stats.pollErrors, lastPollError: stats.lastPollError, pollMs } : null,
-             started: stats.started, stopped: stats.stopped, startFailures: stats.startFailures, ready, uptime: process.uptime(),
+    // `build`: which code this is (L3_BUILD, else the package version) — a fleet on two images looked like one fleet
+    return { ok, starting: up && !ready, miner: address, build: build || null, shards, count: miners.size, static: fixed, assign: { ...astats }, engine: url ? { url, listed: stats.listed, lastPoll: stats.lastPoll, lastPollOk: stats.lastPollOk, polls: stats.polls, pollErrors: stats.pollErrors, lastPollError: stats.lastPollError, pollMs,
+               goodPolls: stats.goodPolls, lastGoodPoll: stats.lastGoodPoll, badPolls: stats.badPolls, lastBadPoll: stats.lastBadPoll, stopAfter: STOP_AFTER, maxStarts: MAX_STARTS, startsDeferred: stats.startsDeferred } : null,
+             started: stats.started, stopped: stats.stopped, startFailures: stats.startFailures, rearms: stats.rearms, ready, uptime: process.uptime(),
              journals: journalDir ? { dir: journalDir, retainDays: journalRetainDays, ...jstats } : null };
   }
   const healthy = () => status().ok;
+  /// is the PROCESS doing its job — started, which run.mjs does only once the log is connected? Nothing about soundness.
+  const live = () => ({ ok: started && !stopping, started, miner: address, build: build || null, shards: miners.size, ready, uptime: process.uptime() });
   /// run the journal sweep now (the timer calls it every journalSweepMs); returns its counters
   const sweepNow = () => sweepJournals();
 
@@ -274,6 +389,11 @@ export function createFleet({ newMiner, static: staticShards = [], engineUrl = n
       g('fills_total', l, s.fills, 'fills the miner matched');
       g('gaps_total', l, s.gaps, 'gaps seen in the log');
       g('errors_total', l, s.errors, 'batches that threw');
+      g('ignored_records_total', l, s.ignored || 0, 'records in the orders topic that were not a batch of an allowed sequencer');
+      g('malformed_batches_total', l, s.malformed || 0, 'batches this miner could not apply and dissented on');
+      g('self_contradictions_total', l, s.selfContradictions || 0, 'batches where the recomputed vote differed from the one already signed (nothing new was published)');
+      g('votes_resent_total', l, (s.resent || 0) + (s.resentAtBoot || 0), 'votes sent again exactly as first signed');
+      g('quorum_tracked', l, s.quorum ? s.quorum.tracked : 0, 'batches this miner\'s own quorum is holding');
       g('index', l, s.index, 'the last batch index applied');
       g('epoch', l, s.epoch, 'the current epoch');
       g('offset', l, s.offset, 'the last log offset applied');
@@ -300,14 +420,19 @@ export function createFleet({ newMiner, static: staticShards = [], engineUrl = n
     g('fleet_stopped_total', me, stats.stopped, 'miners stopped');
     g('fleet_start_failures_total', me, stats.startFailures, 'miners that failed to start');
     g('fleet_ready', me, ready ? 1 : 0, '1 once the first reconcile completed');
+    g('fleet_bad_polls_total', me, stats.badPolls, 'engine answers that were not a usable list (empty, or taken with the market cache unloaded)');
+    g('fleet_rearms_total', me, stats.rearms, 'stalled shards stopped and started again');
+    g('build_info', `${me},build="${String(build || 'unknown').replace(/["\\\n]/g, '')}"`, 1, 'the build this fleet member runs (L3_BUILD, else the package version)');
     g('up', me, 1, 'process up');
     return lines.join('\n') + '\n';
   }
 
   let server = null;
-  /// /healthz (200 while every shard is sound, 503 otherwise) and /metrics for the whole fleet
+  /// /livez (200 once started — the orchestrator's check), /healthz (200 while every shard is sound, 503 otherwise —
+  /// the report) and /metrics for the whole fleet. See the header for why the first two are not the same question.
   function serve(port = 8080, host = '0.0.0.0') {
     server = http.createServer((req, res) => {
+      if (req.url === '/livez') { const l = live(); res.writeHead(l.ok ? 200 : 503, { 'content-type': 'application/json' }); return res.end(JSON.stringify(l)); }
       if (req.url === '/healthz' || req.url === '/') {
         const s = status();
         res.writeHead(s.ok ? 200 : 503, { 'content-type': 'application/json' });
@@ -320,6 +445,6 @@ export function createFleet({ newMiner, static: staticShards = [], engineUrl = n
     return server;
   }
 
-  const api = { start, stop, reconcile, status, healthy, metricsText, serve, shards: () => [...miners.keys()], minerOf: (s) => miners.get(String(s))?.miner || null, sweepJournals: sweepNow, stats, get ready() { return ready; } };
+  const api = { start, stop, reconcile, rearmPass, status, healthy, live, metricsText, serve, shards: () => [...miners.keys()], minerOf: (s) => miners.get(String(s))?.miner || null, sweepJournals: sweepNow, stats, get ready() { return ready; } };
   return api;
 }

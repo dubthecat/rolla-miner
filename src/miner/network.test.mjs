@@ -213,7 +213,11 @@ test('the fleet follows the engine: a resolved market leaves, its journal is rec
 
     // 201 resolves: the engine stops listing it
     net.setListing(['202']);
+    // a shard leaves after it is absent from three GOOD polls in a row (fleet.js: a booting engine's partial list
+    // used to stop live shards on one answer), so one poll keeps it and the third lets it go
     await net.reconcileAll();
+    for (const f of net.fleets) assert.deepEqual(f.fleet.shards().sort(), ['201', '202'], 'one poll without it is not enough');
+    await net.reconcileAll(); await net.reconcileAll();
     for (const f of net.fleets) assert.deepEqual(f.fleet.shards(), ['202'], 'the miner for the resolved market was stopped');
     // and with the retention window at zero its journal goes on the next sweep
     for (const f of net.fleets) {

@@ -1,9 +1,9 @@
 // lib/quote-math.js — the market maker's quote, as arithmetic.
 //
-// This is the whole of what decides where a maker's two prices go: the half-spread from the fair's own band, its
+// This is the whole of what decides where a maker's prices go: the half-spread from the fair's own band, its
 // floor, the cap relative to the price, the inventory skew, the tick rounding, the clamps, the post-only pull
-// inside somebody else's resting order, and the three decisions above them — requote, floor, or pull. No wallet,
-// no chain, no viem: given a fair it returns two numbers.
+// inside somebody else's resting order, the rungs behind the touch, and the three decisions above them all —
+// requote, floor, or pull. No wallet, no chain, no viem: given a fair it returns prices and sizes.
 //
 // It lives here, on its own, for one reason. `engine/mm/strategies/l3-quoter.js` is the live maker and
 // `engine/l3/miner/flow.js` is the load harness that is supposed to put the venue's OWN books under load. If the
@@ -35,6 +35,65 @@ export function sizeForNotional({ size = 5, price = 0.5, minNotional = 0.01 } = 
 }
 /// the inventory skew in price: long (position > 0) → both quotes lower, short → higher; ±max at one quote size of inventory
 export function skewOf({ position = 0, size = 5, max = 0.01 } = {}) { const s = size > 0 ? size : 1; return r6(-clamp(num(position, 0) / s, -1, 1) * Math.max(0, num(max, 0))); }
+
+// ---- the ladder ------------------------------------------------------------------------------------------------------
+// One price a side is a WALL, not a book: a taker sees the whole quote at the touch and nothing behind it, so any order
+// larger than the quote walks straight off the end of the book instead of up a staircase. Every real venue shows rungs.
+//
+// This geometry lives here, next to the quote it extends, for the reason the module exists at all: the load harness
+// (engine/l3/miner/flow.js) has laddered since it was written and the live maker never did, so every number the harness
+// measured — fill rate, adverse selection, the epoch commitment's cost — was measured against a book shape production
+// did not have. Both import these two functions now, so the shape cannot drift again.
+//
+// SIZE DECAYS OUTWARD, 1/(level + 1). A maker whose binding constraint is inventory (ours: full sets minted from
+// collateral, see docs/MARKET-MAKER.md) buys price points far more cheaply than it buys size. Three rungs at
+// 1 / 1/2 / 1/3 reserve 1.83× the capital of a single quote and show three prices; three FLAT rungs reserve 3× to show
+// the same three. The touch — the price the board card reads and the one a taker hits first — keeps the full size.
+
+/// rung `level` of one side's ladder: level 0 is the touch, each further rung one `ladderTick` further out. null when
+/// the price grid has run out of room, which is how a ladder on a 1c outcome comes out shorter than one at 50c instead
+/// of stacking three orders on the bottom tick and calling it depth.
+export function rungPrice({ touch, level = 0, buy = true, ladderTick = null, tick = 0.005 } = {}) {
+  const t = Math.max(1e-4, num(tick, 0.005));
+  const step = Math.max(t, num(ladderTick, 0) || t);
+  const l = Math.max(0, Math.floor(num(level, 0)));
+  const p = r6(num(touch, NaN) + (buy ? -1 : 1) * l * step);
+  if (!Number.isFinite(p) || p < t - 1e-9 || p > 1 - t + 1e-9) return null;
+  return p;
+}
+/// a rung's size: the touch carries the whole quote, each rung out 1/(level + 1) of it — then raised, as every size
+/// here is, to clear the book's minimum notional at that rung's own (and on the bid side, cheaper) price.
+export function rungSize({ size = 5, level = 0, price = 0.5, minNotional = 0.01 } = {}) {
+  const l = Math.max(0, Math.floor(num(level, 0)));
+  return sizeForNotional({ size: num(size, 0) / (l + 1), price, minNotional });
+}
+/**
+ * rungsOf({ bid, ask, levels, ladderTick, size, tick, minNotional }) → { bids: [{ level, price, size }], asks: [...] }
+ *
+ * Named rungsOf and not ladderOf because `ladderOf` is already taken, across twenty files, for the AMM outcome-ladder
+ * table (engine/outcome-ladders.js — pools, not prices). Two functions of that name doing unrelated things in the same
+ * maker would be a trap for whoever reads this next.
+ *
+ * The whole of one book's wanted shape, from the two prices quoteMath returned. `levels: 1` gives back exactly the
+ * single quote it always gave, which is why this is safe to call unconditionally. A side can come back SHORTER than
+ * `levels` (a rung ran off the grid) or empty (the touch itself did), and the caller must read the length rather than
+ * assume it: a ladder near 0 or 1 is genuinely shallower, and pretending otherwise is how you get three orders at the
+ * same price.
+ */
+export function rungsOf({ bid, ask, levels = 1, ladderTick = null, size = 5, tick = 0.005, minNotional = 0.01 } = {}) {
+  const L = Math.max(1, Math.min(32, Math.floor(num(levels, 1))));
+  const out = { bids: [], asks: [] };
+  for (const [k, touch, buy] of [['bids', bid, true], ['asks', ask, false]]) {
+    for (let l = 0; l < L; l++) {
+      const price = rungPrice({ touch, level: l, buy, ladderTick, tick });
+      if (price == null) continue;
+      const sz = rungSize({ size, level: l, price, minNotional });
+      if (!(sz > 0)) continue;
+      out[k].push({ level: l, price, size: sz });
+    }
+  }
+  return out;
+}
 /**
  * quoteMath({ p, band, halfMin, minHalf, bandK, skew, tick, others, confidence, minConf, lowConfSpread }) → { bid, ask, half, lowConf }
  *   p       the fair probability of the outcome;  band  [lo, hi] of the fair
