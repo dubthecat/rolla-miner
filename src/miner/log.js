@@ -361,7 +361,11 @@ export async function createKafkaLog({ brokers, clientId = 'rolla-l3', groupPref
   /// a topic that was just auto-created has no leader for a moment and the broker answers "This server does not
   /// host this topic-partition" (or LEADER_NOT_AVAILABLE); a fresh shard's first offset/append/subscribe lands
   /// exactly there, so those wait for leadership instead of failing the shard
-  const NO_LEADER = /does not host this topic-partition|LEADER_NOT_AVAILABLE|NOT_LEADER|UNKNOWN_TOPIC_OR_PARTITION|not the leader/i;
+  // kafkajs's fetchTopicOffsets destructures `low.pop()` without checking it: when the broker's ListOffsets answer for
+  // the low watermark comes back empty — seen once on shard 19092 at the 2026-11-29 boot, four shards replaying at once —
+  // it throws a TypeError, "Cannot destructure property 'partitions' of 'low.pop(...)'". The same question a second
+  // later answers. It is retried here like a leader that is not there yet; one that never clears still throws.
+  const NO_LEADER = /does not host this topic-partition|LEADER_NOT_AVAILABLE|NOT_LEADER|UNKNOWN_TOPIC_OR_PARTITION|not the leader|Cannot destructure property 'partitions'/i;
   async function withLeader(what, fn, attempts = 20) {
     for (let i = 0; ; i++) {
       try { return await fn(); }

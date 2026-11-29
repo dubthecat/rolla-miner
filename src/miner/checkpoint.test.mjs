@@ -518,3 +518,81 @@ test('a checkpoint written while this miner was dissenting carries that on its f
   checkpoint.write(dir, SHARD, { ...clean, dissents: 0 });
   assert.equal(Number(checkpoint.read(dir, SHARD).dissents), 0);
 });
+
+// ---------------------------------------------------------------------------- a votes topic retention has trimmed
+// verifyAgainstLog read the votes topic from offset 0 with a plain read. Production's votes topics are trimmed by
+// retention (votes.19092 begins at 836,053), and on the Kafka log a plain read waits for every offset of its window:
+// a window below the low watermark never fills, so every miner start spent the whole read window (15 s) per shard,
+// read nothing, and fell to the sequencer-signature bootstrap. The stand-in below is a FileLog whose low has been
+// moved: range() says where each topic begins, and a PLAIN read whose window starts below that is counted as a wait
+// (the 15 s) and answers only with what is held — the KafkaLog contract (log.js readWindow), without the clock.
+function trimmedLog(log, lows) {
+  const st = { waited: 0, reads: [] };
+  const lowOf = (t) => Number(lows[t] || 0);
+  return { ...log, kind: 'trimmed', st,
+    async range(t) { const r = await log.range(t); return { low: Math.min(r.high, lowOf(t)), high: r.high }; },
+    async read(t, from = 0, limit = Infinity, opts = {}) {
+      const low = lowOf(t); st.reads.push({ t, from: Number(from), limit, exact: !!opts.exact });
+      if (opts.exact) { const at = Math.max(Number(from), low); return log.read(t, at, Math.max(0, Number(limit) - (at - Number(from))), opts); }
+      if (Number(from) < low) st.waited++;
+      return (await log.read(t, from, limit)).filter((x) => x.offset >= low);
+    } };
+}
+const voteOffset = async (log, index) => (await log.read(votesTopic(SHARD), 0, Infinity)).find((x) => Number(x.value.index) === Number(index)).offset;
+
+test('a votes topic trimmed by retention is read from its low watermark — no read waits on offsets that are gone — and still reaches the right verdict', async () => {
+  const dir = tmp();
+  const v = await venue(dir);
+  const { snap, epochBatch } = served(v);
+  const E = Number(epochBatch.index), at = await voteOffset(v.log, E), high = (await v.log.range(votesTopic(SHARD))).high;
+  assert.ok(at > 0, 'the fixture has votes before the epoch boundary\'s, to trim');
+  const opts = { threshold: 1, ordersTopic, votesTopic };
+  // the batch's votes are still held: accepted on them, and the read began at the low watermark
+  let t = trimmedLog(v.log, { [votesTopic(SHARD)]: at });
+  let r = await cpmod.verifyAgainstLog(t, SHARD, snap, opts);
+  assert.equal(r.ok, true, r.why); assert.equal(r.votes, 1); assert.equal(r.bootstrap, undefined, 'settled by the votes, not the bootstrap');
+  assert.equal(t.st.waited, 0, `a read waited below the low watermark: ${JSON.stringify(t.st.reads)}`);
+  assert.deepEqual({ from: r.votesRead.from, low: r.votesRead.low, high: r.votesRead.high }, { from: at, low: at, high });
+  // the batch's votes were trimmed away: below the threshold — refused, or bootstrapped on the sequencer's signature
+  t = trimmedLog(v.log, { [votesTopic(SHARD)]: at + 1 });
+  r = await cpmod.verifyAgainstLog(t, SHARD, snap, opts);
+  assert.equal(r.ok, false); assert.match(r.why, /0 agreeing vote\(s\), threshold is 1/); assert.equal(t.st.waited, 0);
+  r = await cpmod.verifyAgainstLog(t, SHARD, snap, { ...opts, bootstrap: true, sequencers: [v.seqAcct.address] });
+  assert.equal(r.ok, true, r.why); assert.equal(r.bootstrap, true); assert.equal(r.votes, 0);
+  // and a votes topic retention emptied (low == high): nothing to read, nothing waited on, the same verdicts
+  t = trimmedLog(v.log, { [votesTopic(SHARD)]: high });
+  r = await cpmod.verifyAgainstLog(t, SHARD, snap, opts);
+  assert.equal(r.ok, false); assert.match(r.why, /0 agreeing vote/); assert.equal(t.st.waited, 0);
+  assert.equal(t.st.reads.filter((x) => x.t === votesTopic(SHARD)).length, 0, 'an emptied topic was read anyway');
+  // what the code before this did on the same log: it read from 0 and waited (here: counted; on the broker: 15 s)
+  t = trimmedLog(v.log, { [votesTopic(SHARD)]: at });
+  await t.read(votesTopic(SHARD), 0, 100000);
+  assert.equal(t.st.waited, 1, 'the stand-in counts the wait the old read paid');
+  await v.voter.stop();
+});
+
+test('a votes topic longer than one read is read where the batch\'s votes are, not its oldest records; a log without range() is read from 0 as before', async () => {
+  const dir = tmp();
+  const v = await venue(dir);
+  const { snap, epochBatch } = served(v);
+  const E = Number(epochBatch.index), at = await voteOffset(v.log, E);
+  const { high } = await v.log.range(votesTopic(SHARD));
+  const low = 2;
+  assert.ok(at - low > 4 && high - low > 4, 'the fixture holds more votes than the small read below');
+  const t = trimmedLog(v.log, { [votesTopic(SHARD)]: low });
+  // four records a read: the oldest four held (low..low+3) hold no vote for batch E — the bisection finds where they are
+  const r = await cpmod.verifyAgainstLog(t, SHARD, snap, { threshold: 1, ordersTopic, votesTopic, votesLimit: 4, votesBack: 1 });
+  assert.equal(r.ok, true, r.why); assert.equal(r.votes, 1);
+  assert.ok(r.votesRead.from > low && r.votesRead.from <= at, `read from ${r.votesRead.from}, the batch's vote is at ${at}`);
+  assert.equal(t.st.waited, 0);
+  // the old reader on the same small window: the oldest four, no vote for E
+  const oldest = await t.read(votesTopic(SHARD), low, 4);
+  assert.ok(!oldest.some((x) => Number(x.value.index) === E));
+  // a Log that predates range() (a test's wrapper): from 0, exactly as before
+  const bare = { ...v.log }; delete bare.range;
+  const reads = []; const inner = bare.read; bare.read = (tp, from, limit, o) => { reads.push({ tp, from }); return inner(tp, from, limit, o); };
+  const b = await cpmod.verifyAgainstLog(bare, SHARD, snap, { threshold: 1, ordersTopic, votesTopic });
+  assert.equal(b.ok, true, b.why); assert.equal(b.votesRead.from, 0);
+  assert.deepEqual(reads.filter((x) => x.tp === votesTopic(SHARD)), [{ tp: votesTopic(SHARD), from: 0 }]);
+  await v.voter.stop();
+});

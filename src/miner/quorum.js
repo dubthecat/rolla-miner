@@ -70,6 +70,7 @@ export function dissentCause(v, b) {
   const why = String((v && v.why) || '');
   if (/^op \d+/.test(why)) return 'signature';                      // an order the miner refuses: its signature, its hash, its session grant
   if (/^malformed/.test(why)) return 'malformed';                   // an op the miner could not apply at all
+  if (/^genesis/.test(why)) return 'genesis';                       // batch 0 of a later generation that does not carry the book it links (generation.js)
   if (/^prevRoot /.test(why)) return 'prevRoot';                    // the batch does not follow the one this miner holds
   if (b) {
     if (v.ordersRoot && b.ordersRoot && v.ordersRoot !== b.ordersRoot) return 'ordersRoot';

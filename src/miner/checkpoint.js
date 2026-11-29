@@ -263,7 +263,50 @@ export async function locateBatch(log, topic, index, { head = null, at = null, r
   return null;
 }
 
-export async function verifyAgainstLog(log, shard, snap, { threshold = 2, ordersTopic, votesTopic, sequencers = null, bootstrap = false } = {}) {
+/**
+ * readVotesFor(log, topic, index, { limit, back }) → { rows, from, low, high }
+ *
+ * The votes a checkpoint check counts, read with a PLAIN read (verifyAgainstLog says why) — from where the topic
+ * actually begins. It read from offset 0, and production's votes topics have been trimmed by retention
+ * (`votes.19092` begins at 836,053): on the Kafka log a plain read waits for every offset of its window, and a window
+ * below the low watermark never fills, so every miner start spent the whole read window (L3_KAFKA_READ_MS, 15 s) per
+ * shard, read nothing, and fell to the sequencer-signature bootstrap whatever the topic still held.
+ *
+ *   a log with range():  the read starts at `low`. A topic holding no more than `limit` records is read whole, as
+ *                        before; a longer one is read from just before the batch's votes — found by bisection on the
+ *                        index the records carry (votes go out in index order; `back` records of slack before the
+ *                        first one at or above `index`, for a miner whose vote came late) — instead of the oldest
+ *                        `limit`, which on a long topic are not the ones a checkpoint near the tail needs.
+ *   a log without it:    (a test's wrapper) from 0, as before.
+ *   range() that throws: the plain read from 0, as before — this read was never one a broken range could make worse.
+ *
+ * Whatever it misses can only UNDER-count: votes for the batch that retention took are gone from every reader, and a
+ * bisection fooled by a vote re-sent out of order reads a window without them. Either way the checkpoint is refused,
+ * or accepted on the sequencer's signature under `bootstrap` — never accepted on votes that were not there.
+ */
+export async function readVotesFor(log, topic, index, { limit = 100000, back = 4096 } = {}) {
+  const cap = Math.max(1, Number(limit) || 100000), want = Number(index);
+  let r = null;
+  if (typeof log.range === 'function') { try { r = await rangeOf(log, topic); } catch { r = null; } }
+  if (!r) return { rows: await log.read(topic, 0, cap), from: 0, low: null, high: null };
+  const { low, high } = r;
+  if (!(high > low)) return { rows: [], from: low, low, high };
+  if (high - low <= cap) return { rows: await log.read(topic, low, high - low), from: low, low, high };
+  // lo ends at the first offset whose record carries an index >= want (on a topic in index order); a probe that cannot
+  // tell (nothing came back, or no record with an index) stops the search where it stands
+  let lo = low, hi = high - 1;
+  for (let steps = 0; lo <= hi && steps < 64; steps++) {
+    const mid = Math.floor((lo + hi) / 2);
+    let rows = []; try { rows = await log.read(topic, mid, 4); } catch { rows = []; }
+    const x = (rows || []).find((y) => y && y.value && Number.isFinite(Number(y.value.index)));
+    if (!x) break;
+    if (Number(x.value.index) >= want) hi = mid - 1; else lo = Math.max(mid, Number(x.offset)) + 1;
+  }
+  const from = Math.max(low, Math.min(lo, high - 1) - Math.max(0, Number(back) || 0));
+  return { rows: await log.read(topic, from, Math.min(cap, high - from)), from, low, high };
+}
+
+export async function verifyAgainstLog(log, shard, snap, { threshold = 2, ordersTopic, votesTopic, sequencers = null, bootstrap = false, votesLimit = 100000, votesBack = 4096 } = {}) {
   if (!snap) return { ok: false, why: 'nothing to verify' };
   const index = Number(snap.index);
   if (!Number.isInteger(index) || index < 0) return { ok: false, why: `index ${snap.index}` };
@@ -290,9 +333,11 @@ export async function verifyAgainstLog(log, shard, snap, { threshold = 2, orders
   // agreeing votes, which refuses the checkpoint (or falls to the sequencer's signature under `bootstrap`) and
   // costs a replay — it can never accept a book the venue did not agree on. An exact read of a votes topic that
   // holds every vote the shard ever took would turn "enough votes were read" into a refusal whenever the whole
-  // topic does not arrive inside one read window.
-  let votes = [];
-  try { votes = await log.read(votesTopic(shard), 0, 100000); } catch (e) { return { ok: false, why: `cannot read the votes: ${e.message}` }; }
+  // topic does not arrive inside one read window. Read from where the topic BEGINS, though (readVotesFor): a votes
+  // topic that retention has trimmed has nothing at offset 0, and a plain read from there waited out its whole
+  // window for records that no longer exist — every shard, every miner start.
+  let votes = [], votesRead = null;
+  try { votesRead = await readVotesFor(log, votesTopic(shard), index, { limit: votesLimit, back: votesBack }); votes = votesRead.rows; } catch (e) { return { ok: false, why: `cannot read the votes: ${e.message}` }; }
   const agreed = new Set();
   for (const { value: v } of votes) {
     if (!v || Number(v.index) !== index) continue;
@@ -303,16 +348,17 @@ export async function verifyAgainstLog(log, shard, snap, { threshold = 2, orders
   // the offset the batch ACTUALLY sits at, so a restoring miner resumes from the right place rather than from
   // whatever the writer guessed (see locateBatch)
   const at = found.offset;
-  if (agreed.size >= threshold) return { ok: true, why: null, votes: agreed.size, batchRoot: batch.batchRoot, offset: at };
+  const read = votesRead ? { from: votesRead.from, low: votesRead.low, high: votesRead.high, rows: votes.length } : null;
+  if (agreed.size >= threshold) return { ok: true, why: null, votes: agreed.size, batchRoot: batch.batchRoot, offset: at, votesRead: read };
   if (bootstrap) {
     // the sequencer's own signature over the root that commits to this book
     const allow = new Set([...(sequencers || [])].map((a) => String(a).toLowerCase()));
     if (!allow.size) return { ok: false, why: `batch ${index} has ${agreed.size} agreeing vote(s) and bootstrap has no sequencer allowlist to check against`, votes: agreed.size };
     const who = batch.sig ? recoverDigestSigner(batch.batchRoot, batch.sig) : null;
     if (who && allow.has(String(who).toLowerCase())) {
-      return { ok: true, why: `bootstrap: ${agreed.size} agreeing vote(s), below the threshold of ${threshold}, accepted on the sequencer's signature over batch ${index}`, votes: agreed.size, batchRoot: batch.batchRoot, bootstrap: true, sequencer: who, offset: at };
+      return { ok: true, why: `bootstrap: ${agreed.size} agreeing vote(s), below the threshold of ${threshold}, accepted on the sequencer's signature over batch ${index}`, votes: agreed.size, batchRoot: batch.batchRoot, bootstrap: true, sequencer: who, offset: at, votesRead: read };
     }
-    return { ok: false, why: `batch ${index} has ${agreed.size} agreeing vote(s) and is not signed by a known sequencer (${who || 'no signature'})`, votes: agreed.size };
+    return { ok: false, why: `batch ${index} has ${agreed.size} agreeing vote(s) and is not signed by a known sequencer (${who || 'no signature'})`, votes: agreed.size, votesRead: read };
   }
-  return { ok: false, why: `batch ${index} has ${agreed.size} agreeing vote(s), threshold is ${threshold}`, votes: agreed.size };
+  return { ok: false, why: `batch ${index} has ${agreed.size} agreeing vote(s), threshold is ${threshold}`, votes: agreed.size, votesRead: read };
 }

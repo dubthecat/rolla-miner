@@ -1,7 +1,7 @@
 // node --test engine/l3/miner/compat.test.mjs — the DEPLOYED miners, run against what HEAD seals.
 //
-// The live fleet's images were built from 96eead7 and e165158 and will stay that old for a while. Everything HEAD's
-// hot paths were rewritten for — roots through a WebAssembly keccak, signatures through libsecp256k1, a hand-packed
+// The live fleet's images were built from 96eead7 and e165158, then e015af0 (2026-11-29), and lag HEAD for a while.
+// Everything HEAD's hot paths were rewritten for — roots through a WebAssembly keccak, signatures through libsecp256k1, a hand-packed
 // order hash, one encoder for the log, adaptive sealing — is allowed only because none of it changes a byte those
 // builds read or compute. This test does not argue that; it runs them. For each deployed commit it extracts the miner
 // AS IT WAS (engine/l3/miner/*.js, engine/l3/matcher.js, the three lib files, and whatever those import, with the same
@@ -35,7 +35,7 @@ import { orderHash, VERIFY } from './verify.js';
 import { accountFromKey, isBound, SIGN } from './sign.js';
 import { BOOK_DOMAIN, L3_ORDER_TYPES, l3OrderFor, serializeL3Order } from '../desk.js';
 
-const DEPLOYED = ['96eead7', 'e165158'];
+const DEPLOYED = ['96eead7', 'e165158', 'e015af0'];      // e015af0: rolla-miner 44e2afb, the build the fleet is rolled to on 2026-11-29
 const HERE = path.dirname(fileURLToPath(import.meta.url)), APP = path.resolve(HERE, '../../..');
 const SECP = createRequire(import.meta.url)('secp256k1');
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'l3compat-'));
@@ -267,13 +267,16 @@ for (const sha of DEPLOYED) {
         assert.ok(/^0x[0-9a-f]{130}$/.test(o.finalSig), `${at}: no L3Final signature`);
         assert.equal(h.finalSig, o.finalSig, `${at}: the L3Final signature`);
         // what went over the wire is what was compared (the vote's own clock aside). HEAD's vote may also carry the
-        // UNSIGNED annotations the deployed builds predate — `build` (which build is voting) and, on a dissent only,
-        // `cause` (miner.js) — outside the digest and both signatures, so a deployed reader ignores them. Nothing
-        // else may differ: every signed field and every other byte is the deployed build's.
-        const { at: _a, ...po } = was.pub.get(i), { at: _b, build: _build, cause: _cause, ...ph } = now.pub.get(i);
+        // UNSIGNED annotations the deployed builds predate — `build` (which build is voting), `caps` (what it follows:
+        // ['gen'], shard generations — docs/L3-MINERS.md §7.4) and, on a dissent only, `cause` (miner.js) — outside the
+        // digest and both signatures, so a deployed reader ignores them. Nothing else may differ: every signed field and
+        // every other byte is the deployed build's. (A deployed build may itself carry `build`: it is compared as-is.)
+        const { at: _a, caps: _ocaps, ...po } = was.pub.get(i), { at: _b, build: _build, cause: _cause, caps: _caps, ...ph } = now.pub.get(i);
+        if (po.build !== undefined) { assert.equal(typeof po.build, 'string'); delete po.build; }
         assert.ok(_build === undefined || (typeof _build === 'string' && _build.length > 0), `${at}: vote.build is ${_build}`);
         assert.equal(_cause, undefined, `${at}: an agreeing vote carries a dissent cause`);
-        assert.equal(voteDigestOf({ ...ph, build: _build }), voteDigestOf(ph), `${at}: vote.build is inside the digest`);
+        assert.deepEqual(_caps, ['gen'], `${at}: vote.caps is ${JSON.stringify(_caps)}`);
+        assert.equal(voteDigestOf({ ...ph, build: _build, caps: _caps }), voteDigestOf(ph), `${at}: vote.build / vote.caps is inside the digest`);
         assert.deepEqual(ph, po, `${at}: the published vote`);
         compared++;
       }

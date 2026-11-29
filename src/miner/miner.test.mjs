@@ -608,6 +608,15 @@ async function rigScenario({ commit = 'bookhash' } = {}) {
   assert.equal(q.halted, false);
   assert.equal(q.forks, 0);
   assert.ok(q.finalIndex >= 0);
+  // who voted, as the quorum saw it (engine/l3/watch.js reads this to tell a silent miner): the one miner, its newest
+  // accepted vote, cast just now, agreeing
+  const vt = st.shards[SHARD].voters[minerAcct.address.toLowerCase()];
+  assert.ok(vt, `the rig did not record the miner's votes: ${JSON.stringify(st.shards[SHARD].voters)}`);
+  assert.ok(vt.votes >= 1 && vt.index >= q.finalIndex && vt.ok === true && vt.dissents === 0, JSON.stringify(vt));
+  assert.ok(vt.at > 0 && vt.at <= Date.now() && Date.now() - vt.at < 60000, `vote time ${vt.at}`);
+  assert.ok(vt.build === null || typeof vt.build === 'string');
+  assert.deepEqual(Object.keys(st.shards[SHARD].voters), [minerAcct.address.toLowerCase()], 'only accepted votes are recorded');
+  assert.deepEqual(rig.voters()[SHARD][minerAcct.address.toLowerCase()].index, vt.index);
   const earned = BigInt(q.rewards.accrued[minerAcct.address.toLowerCase()] || '0') + BigInt(q.rewards.epochs.reduce((a, e) => a + Number(e.total), 0));
   assert.ok(earned > 0n, 'the miner earned no µROLLA for the batches it finalized');
   assert.equal([...rig.shard(SHARD).books][0], b, 'the rig did not commit to the engine\'s own book');

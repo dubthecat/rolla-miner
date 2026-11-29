@@ -49,6 +49,9 @@
 //   L3_MARKETS_ACCEPT_UNLOADED=1  fleet mode: take a list the engine answered with `loaded: 0` (an engine with no market
 //                     cache at all); by default such an answer keeps the last good list
 //   L3_REARM_MS / L3_REARM_MAX_MS  fleet mode: a stalled shard is restarted after this long (60000), doubling to the max (3600000)
+//   L3_CATCHUP_CONCURRENCY  fleet mode: how many shards read their votes topics into their signing records at once
+//                     while a poll's shards come up (4; 1 = one after another, as before). Each shard still starts,
+//                     and votes, only once its OWN record is complete (fleet.js startMany)
 //   L3_QUORUM_PENDING how many of the newest unfinalised batches the miner's own view of finality tracks (1024)
 //   L3_SIGNED_KEEP    how many of its newest votes the signing record keeps whole for resending (128); L3_SIGNED_FSYNC=1
 //                     fsyncs every record (signed.js)

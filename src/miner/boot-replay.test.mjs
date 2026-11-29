@@ -604,6 +604,23 @@ test('range() says "absent" only when the log was ASKED: a broker that cannot li
   await seq.stop(); await flog.close();
 });
 
+test("an empty offsets answer from kafkajs (19092's boot, 2026-11-29) is retried, not a failed boot", async () => {
+  const ctl = { bad: 2, calls: 0 };
+  const kafkajs = { logLevel: { ERROR: 1 }, Kafka: class {
+    producer() { return { connect: async () => { }, disconnect: async () => { }, send: async () => [{ baseOffset: '27' }] }; }
+    admin() { return { connect: async () => { }, disconnect: async () => { }, listTopics: async () => ['orders.71'],
+      fetchTopicOffsets: async () => { ctl.calls++; if (ctl.bad > 0) { ctl.bad--; throw new TypeError("Cannot destructure property 'partitions' of 'low.pop(...)' as it is undefined."); } return [{ partition: 0, offset: '27', high: '27', low: '3' }]; } }; }
+    consumer() { throw new Error('not needed'); }
+  } };
+  const { createKafkaLog } = await import('./log.js');
+  const log = await createKafkaLog({ brokers: 'x:9092', kafkajs });
+  assert.deepEqual(await log.range('orders.71'), { low: 3, high: 27 }, 'the first empty answer failed the boot');
+  assert.equal(ctl.calls, 3);
+  ctl.bad = 1000;                                                      // one that never clears still throws, after the bounded wait
+  await assert.rejects(() => log.range('orders.71'), /Cannot destructure/);
+  await log.close();
+});
+
 // --------------------------------------------------------------------- 12 · an inexact replay is never acted on
 test('base "trimmed" on a HEALTHY shard: the engine keeps its matchers, nothing is re-sequenced, and the miners still agree at the next epoch boundaries', async () => {
   for (const low of [2, 7, 12, 20]) {

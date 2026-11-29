@@ -49,6 +49,7 @@ import * as checkpoint from './checkpoint.js';
 import { rewardsFromEnv } from './rewards.js';
 import { ordersTopic, votesTopic } from './log.js';
 import { createCommitState } from './commit-state.js';
+import { parseShard, genesisRootOf, sealDigestOf, isSealOf, GEN_CAP } from './generation.js';
 
 const lower = (a) => String(a || '').toLowerCase();
 const HEX32 = /^0x[0-9a-fA-F]{64}$/;
@@ -150,9 +151,17 @@ export function createShardState({ newBook = null, logger = null, commit = null,
       return { fills: [], cancelled: !!o, remaining: o ? o.remaining : 0n, reason: o ? null : 'unknown order' };
     }
     const o = parsed || parseL3Order(op.order);
+    // `rem`: what is left of a partly filled order a GENESIS batch carries over from the sealed generation (docs/L3-MINERS.md
+    // §7.4). The sequencer's claim, bounded here by the signed size and on chain by the order's cumulative fill. A value
+    // outside (0, size] is a reject. A miner refuses `rem` anywhere but a genesis batch BEFORE it gets here (handleBatch).
+    let remaining;
+    if (op.rem != null) {
+      try { remaining = BigInt(op.rem); } catch { remaining = -1n; }
+      if (!(remaining > 0n) || remaining > o.size) { rejects++; return { fills: [], rested: false, remaining: 0n, reason: 'bad rem', seq: 0 }; }
+    }
     const b = bookFor(o.marketId, o.outcome);
     const user = lower(o.user);
-    const r = b.add({ hash: op.hash, user, buy: o.buy, price: o.price, size: o.size, postOnly: o.postOnly, ioc: o.ioc, ts: op.at || 0 });
+    const r = b.add({ hash: op.hash, user, buy: o.buy, price: o.price, size: o.size, ...(remaining != null ? { remaining } : {}), postOnly: o.postOnly, ioc: o.ioc, ts: op.at || 0 });
     fills += r.fills.length; if (r.reason) rejects++;
     cs.applied(r, { hash: op.hash, user, buy: o.buy, price: o.price });   // the makers it hit, and itself if it rests
     return r;
@@ -233,6 +242,10 @@ export function createMiner({
   const finalBook = (() => { const b = bookL3 || env.PREDICT_BOOK_L3 || env.L3_BOOK_L3 || ''; return /^0x[0-9a-fA-F]{40}$/.test(b) ? b : null; })();
   const finalDomain = finalBook ? BOOK_DOMAIN(Number(dom.chainId), finalBook) : null;
   const sid = shardId(shard);
+  // SHARD GENERATIONS (generation.js, docs/L3-MINERS.md §7.4). A generation-1 shard (today's string) runs none of the
+  // genesis rules below; a `<base>.g<N>` shard begins at a GENESIS batch that carries the sealed parent's resting orders.
+  const SHARD = parseShard(shard), GEN = SHARD ? SHARD.gen : 1, PARENT = GEN > 1 ? `${SHARD.base}${GEN > 2 ? `.g${GEN - 1}` : ''}` : null;
+  let sealed = null;                                   // { successor, index, root, offset, at }: this chain is closed (a seal record)
   let make = newBook || (() => createBook());          // replaced by the native factory in start() when asked
   const newState = () => createShardState({ newBook: make, logger: logFn, commit, env });
   let state = newState();
@@ -357,6 +370,7 @@ export function createMiner({
     ignored: 0, malformed: 0, resent: 0, resentAtBoot: 0, alreadyInLog: 0, resigned: 0, selfContradictions: 0, votesPaused: 0 };
   const dissentsBy = {};                               // cause → count (quorum.js dissentCause), this process
   let index = -1, epoch = 0, prevRoot = ZERO32, offset = -1, stalled = null, subOrders = null, subVotes = null, started = false, stopping = false;
+  let preparing = null, prepared = false;     // prepare(): the signing record caught up with the votes topic
   let lastVote = null, lastBookHash = ZERO32, inflight = Promise.resolve(), warnedDomain = false;
   let lastIgnored = null, lastDissent = null, contradiction = null, bootUnsent = null;
   const recent = new Map();                            // index → { batch, fills }, for challenge proofs
@@ -415,9 +429,39 @@ export function createMiner({
     return null;
   }
 
+  /// A SEAL record on this shard's orders topic: the sequencer has closed this chain and the market continues on
+  /// `v.shard` (a later generation of the same base). Honoured only when it is signed by a sequencer this miner follows
+  /// (any signature that recovers, without an allowlist — as for a batch); from then on nothing in this topic is applied
+  /// or voted on, so a stale sequencer appending after the seal can never reach a threshold here. Not a stall.
+  function judgeSeal(off, v) {
+    const next = parseShard(v.shard);
+    if (!SHARD || !next || next.base !== SHARD.base || next.gen <= GEN) { ignore(off, `a seal naming ${JSON.stringify(v.shard)}, which is not a later generation of ${shard}`); return; }
+    let who = null;
+    try { who = recoverDigestSigner(sealDigestOf({ parent: shard, successor: v.shard, index: v.index, root: v.root }), v.sig); } catch { who = null; }
+    if (!who || (allowSeq && !allowSeq.has(who))) { ignore(off, `a seal not signed by a known sequencer (${who || 'no signature that recovers'})`); return; }
+    sealed = { successor: String(v.shard), index: Number(v.index), root: v.root || null, offset: Number(off), at: Date.now() };
+    logFn(`[l3miner] ${shard}: SEALED at offset ${off} — the chain ends at batch ${v.index} and the market continues on ${v.shard}; nothing after the seal is applied or voted on here (docs/L3-MINERS.md §7.4)`);
+  }
+
+  /// what a genesis batch must be before a single op of it is applied (refused → a signed dissent, the book untouched):
+  /// it carries its descriptor, the descriptor names the generation and the parent the shard string itself implies, it
+  /// counts its own ops, and it holds nothing but adds numbered from 1. → why, or null.
+  function genesisShape(batch, ops) {
+    const g = batch.genesis;
+    if (!g || typeof g !== 'object') return 'genesis: batch 0 of a later generation carries no genesis descriptor';
+    if (Number(g.gen) !== GEN) return `genesis: it says generation ${JSON.stringify(g.gen)}, the shard is generation ${GEN}`;
+    if (String(g.parent) !== PARENT) return `genesis: it names parent ${JSON.stringify(g.parent)}, the shard continues ${PARENT}`;
+    if (Number(g.ops) !== ops.length) return `genesis: it counts ${JSON.stringify(g.ops)} op(s) and carries ${ops.length}`;
+    const i = ops.findIndex((op) => op.t !== 'add'); if (i >= 0) return `genesis: op ${i} is ${JSON.stringify(ops[i].t)} — a genesis holds adds only`;
+    if (Number(batch.seqFrom) !== 1 || Number(batch.seqTo) !== ops.length) return `genesis: it is numbered ${batch.seqFrom}..${batch.seqTo}, not 1..${ops.length}`;
+    return null;
+  }
+
   async function handleBatch({ offset: off, value: batch }) {
     if (stopping) return;
+    if (sealed) return;                                                      // a closed chain: nothing after its seal counts
     if (!batch || typeof batch !== 'object') { if (!stalled) ignore(off, 'it is not a batch at all'); return; }
+    if (isSealOf(batch, shard)) { judgeSeal(off, batch); return; }
     if (String(batch.shard) !== String(shard)) return;                       // not ours (a shared topic)
     const bi = Number(batch.index);
     if (Number.isInteger(bi) && bi <= index) return;                         // already applied: at-least-once
@@ -436,7 +480,9 @@ export function createMiner({
       // from its checkpoint (a delivery that skipped is cured by that; a log that really lost a batch stalls again,
       // each time a little later, and says so).
       if (index >= 0 && bi !== index + 1) { m.gaps++; stalled = `the log skipped from ${index} to ${bi}`; logFn(`[l3miner] ${shard}: ${stalled}`); return; }
-      const chainOk = (batch.prevRoot || ZERO32) === prevRoot;
+      // a later generation BEGINS at its genesis: a first batch that is not index 0 is a log this miner cannot stand on
+      if (GEN > 1 && index < 0 && bi !== 0) { m.gaps++; stalled = `generation ${GEN} shard: the first batch must be its genesis (index 0), the log delivered batch ${bi} first`; logFn(`[l3miner] ${shard}: ${stalled}`); return; }
+      const genesisAt = GEN > 1 && bi === 0;
       const ops = Array.isArray(batch.ops) ? batch.ops : [];
       const parsed = new Array(ops.length);
 
@@ -445,14 +491,23 @@ export function createMiner({
       if (batch.ops != null && !Array.isArray(batch.ops)) refused = 'its ops are not a list';
       else if (!safeInt(batch.epoch) || !safeInt(batch.seqFrom) || !safeInt(batch.seqTo)) refused = `its header is not numbers (epoch ${JSON.stringify(batch.epoch)}, seq ${JSON.stringify(batch.seqFrom)}..${JSON.stringify(batch.seqTo)})`;
       else refused = malformedOp(ops, parsed);
+      // `rem` (what is left of a partly filled order) is a claim only a genesis batch may make
+      if (!refused && !genesisAt) { const i = ops.findIndex((op) => op && op.rem != null); if (i >= 0) refused = `op ${i} carries rem outside a genesis batch`; }
+      if (!refused && genesisAt) refused = genesisShape(batch, ops);
       if (!refused) { try { ordersRoot = ordersRootOf(ops); } catch (e) { refused = `its ops do not hash (${e.message})`; } }
 
-      let fills = [], sigs = { ok: true, why: null }, fillsRoot, bookHash, myRoot, broke = null;
+      let fills = [], sigs = { ok: true, why: null }, fillsRoot, bookHash, myRoot, broke = null, genWhy = null;
       const ep = safeInt(batch.epoch) ? Number(batch.epoch) : 0, seqTo = safeInt(batch.seqTo) ? Number(batch.seqTo) : 0;
       if (!refused) {
         sigs = await verifyOps(ops);
         const t1 = process.hrtime.bigint();
-        try { for (let i = 0; i < ops.length; i++) { const r = state.apply(ops[i], parsed[i] || null); if (r.fills?.length) fills.push(...r.fills); } }
+        try {
+          for (let i = 0; i < ops.length; i++) {
+            const r = state.apply(ops[i], parsed[i] || null); if (r.fills?.length) fills.push(...r.fills);
+            // a genesis RE-SEQUENCES resting orders: every one rests, untouched, at exactly what it claims is left
+            if (genesisAt && !genWhy) { const want = ops[i].rem != null ? BigInt(ops[i].rem) : BigInt(parsed[i].size); if (r.reason || r.fills?.length || !r.rested || BigInt(r.remaining) !== want) genWhy = `genesis: op ${i} does not rest untouched (${r.reason || (r.fills?.length ? `${r.fills.length} fill(s)` : `rests ${r.remaining} of ${want}`)})`; }
+          }
+        }
         catch (e) { broke = e; }                                              // past the pre-check: the BOOK failed (a native book process, an invariant)
         m.applyMs += Number(process.hrtime.bigint() - t1) / 1e6; m.fills += fills.length;
       }
@@ -464,6 +519,12 @@ export function createMiner({
         fillsRoot = fillsRootOf(fills);
         bookHash = (batch.bookHash && batch.bookHash !== ZERO32) ? state.bookHash() : ZERO32;
         myRoot = batchRootOf({ shard: String(shard), epoch: ep, index: bi, seqFrom: Number(batch.seqFrom), seqTo, prevRoot: batch.prevRoot || ZERO32, ordersRoot, fillsRoot, bookHash });
+        // the genesis LINK: its prevRoot must be genesisRootOf(this shard, its descriptor, THIS miner's own commitment to
+        // the book the ops built) — which proves the carried book is the one every agreeing miner now holds
+        if (genesisAt && !genWhy) {
+          let link = null; try { link = genesisRootOf(String(shard), { ...batch.genesis, bookHash: state.bookHash() }); } catch (e) { genWhy = `genesis: its descriptor does not encode (${e.message})`; }
+          if (link && link !== batch.prevRoot) genWhy = `genesis: prevRoot ${batch.prevRoot} is not the link ${link} its descriptor and this miner's book give`;
+        }
         m.rootMs += Number(process.hrtime.bigint() - t2) / 1e6;
       } else {
         // A batch this miner cannot apply at all. It still VOTES — a signed dissent that says why — because silence
@@ -479,8 +540,11 @@ export function createMiner({
         sigs = { ok: false, why: `malformed batch: ${refused || `the book failed while applying it (${broke.message})`}` };
       }
 
+      // batch 0 of a later generation names the LINK to its parent (checked above) where any other batch names the root
+      // of the one before
+      const chainOk = genesisAt ? !genWhy : (batch.prevRoot || ZERO32) === prevRoot;
       const ok = myRoot === batch.batchRoot && chainOk && sigs.ok;
-      const why = !sigs.ok ? sigs.why : !chainOk ? `prevRoot ${batch.prevRoot} does not follow ${prevRoot}` : myRoot !== batch.batchRoot ? 'roots differ' : null;
+      const why = !sigs.ok ? sigs.why : genWhy ? genWhy : !chainOk ? `prevRoot ${batch.prevRoot} does not follow ${prevRoot}` : myRoot !== batch.batchRoot ? 'roots differ' : null;
       let vote = {
         shard: String(shard), epoch: ep, index: bi, claimed: batch.batchRoot,
         batchRoot: myRoot, ordersRoot, fillsRoot, bookHash, seqTo,
@@ -491,6 +555,9 @@ export function createMiner({
       const cause = ok ? null : dissentCause(vote, batch);
       if (cause) vote.cause = cause;
       if (BUILD) vote.build = BUILD;
+      // and that this build follows shard generations — what the engine counts before it will re-anchor a market
+      // (docs/L3-MINERS.md §7.4). Unsigned, like `build`.
+      vote.caps = [GEN_CAP];
 
       // ---- SIGN ONCE (signed.js) ----
       const digest = voteDigestOf(vote);
@@ -725,14 +792,24 @@ export function createMiner({
   }
 
   // ------------------------------------------------------------- lifecycle
-  async function start() {
-    if (started) return api; started = true;
-    if (!newBook && env.L3_NATIVE === '1') {            // the native backend, resolved before anything is applied
-      make = await bookFactory({ env, dir, logger: logFn });
-      state.close(); state = newState();
-    }
+  /**
+   * prepare() — the signing record made complete: opened, seeded from an older build's votes journal, and caught up
+   * with what the votes topic says this key signed (signed.js catchUp). Nothing can be voted on before it resolves:
+   * start() awaits it before it subscribes to anything, and every vote this miner sends comes from that subscription
+   * or from the unsent list it computes. It is separate from start() so that a fleet can run the catch-ups of many
+   * shards at once (fleet.js, L3_CATCHUP_CONCURRENCY) — the first start of the sign-once build reads each shard's
+   * whole votes topic, minutes a hot shard on the broker — while each shard still starts, and votes, only after its
+   * OWN record is complete. Memoised: start() calling it again waits for the same one; a rejection is the miner's
+   * (start() rethrows it and the fleet discards this miner, so a retry is a new miner with a new read).
+   */
+  function prepare() {
+    if (!preparing) preparing = doPrepare();
+    return preparing;
+  }
+  async function doPrepare() {
     // What this miner has signed (signed.js), before anything can be voted on. A record that cannot be opened is a
     // miner that cannot promise to sign once: it does not start (fleet.js retries the shard on its next poll).
+    if (stopping) throw new Error('stopped before its signing record was read');
     signed.open();
     if (dir && !signed.stats().existed && jVotes && fs.existsSync(jVotes)) {
       // the first start of this build on a volume an older one wrote: take over what THAT build signed, from its
@@ -747,9 +824,21 @@ export function createMiner({
     // it stops at L3_JOURNAL_MAX_BYTES, is set aside when it does not replay, and knows nothing of what a build that
     // was rolled back to signed. The votes topic holds all of it. Read from where the last boot's read ended; a read
     // that cannot complete means this miner cannot promise to sign once, so it does not start (fleet.js retries).
-    const cu = await signed.catchUp(log, votes, { recover: async (vote, digest) => recoverDigestSigner(digest, vote.sig) });
+    // A stop() during the read ends it at the next page (`abort`): the offset only moves on a completed read.
+    const cu = await signed.catchUp(log, votes, { recover: async (vote, digest) => recoverDigestSigner(digest, vote.sig), abort: () => stopping });
     if (cu.notSigned) logFn(`[l3miner] ${shard}: ${cu.notSigned} record(s) in the votes topic name this miner and are not signed by it — not taken for its votes`);
     bootUnsent = signed.unsent();
+    prepared = true;
+    return cu;
+  }
+  async function start() {
+    if (started) return api; started = true;
+    if (!newBook && env.L3_NATIVE === '1') {            // the native backend, resolved before anything is applied
+      make = await bookFactory({ env, dir, logger: logFn });
+      state.close(); state = newState();
+    }
+    // the signing record, complete, before anything can be voted on (prepare() above; a fleet may have run it already)
+    await prepare();
 
     // A checkpoint first: it is O(resting) where the journal is O(ops) and the log is O(ops) PLUS a signature
     // check apiece. It is self-checking — the file carries the bookHash the restored book has to reproduce — and
@@ -875,6 +964,7 @@ export function createMiner({
   }
   async function stop() {
     stopping = true;
+    try { await preparing; } catch {}      // a catch-up in flight ends at its next page (abort), and only then is the record closed
     try { await inflight; } catch {}
     try { await votesSettled(); } catch {}
     if (voteRetryTimer) { clearTimeout(voteRetryTimer); voteRetryTimer = null; }
@@ -888,13 +978,13 @@ export function createMiner({
 
   // ------------------------------------------------------------- views
   const lagSeconds = () => (m.lastAt ? (Date.now() - m.lastAt) / 1000 : -1);
-  const healthy = () => !stalled && m.dissents === 0 && votesRetry.length === 0 && (m.lastAt === 0 || lagSeconds() * 1000 < staleMs * 20);
+  const healthy = () => !stalled && m.dissents === 0 && votesRetry.length === 0 && (sealed || m.lastAt === 0 || lagSeconds() * 1000 < staleMs * 20);   // a sealed chain is closed, not lagging
   function status() {
     return {
-      shard: String(shard), miner: account.address, build: BUILD || null, log: log.kind, index, epoch, offset, stalled,
+      shard: String(shard), miner: account.address, build: BUILD || null, caps: [GEN_CAP], generation: GEN, sealed, log: log.kind, index, epoch, offset, stalled,
       resting: state.size, bookHash: lastBookHash, prevRoot, finalBook,
       // why it dissents, by cause, and the last one with both sides; what it passed over; what it would not sign twice
-      dissentsBy: { ...dissentsBy }, lastDissent, lastIgnored, selfContradiction: contradiction, signed: signed.stats(), votesPausedAt: votesPaused,
+      dissentsBy: { ...dissentsBy }, lastDissent, lastIgnored, selfContradiction: contradiction, signed: signed.stats(), prepared, votesPausedAt: votesPaused,
       lagSeconds: lagSeconds(), workers: v.workers, votesPending: votesPending.length + votesRetry.length, ...m,
       journalBytes: jBytes, journalCapped: jCapped, journalMax: JOURNAL_MAX, checkpoint: { every: CHECKPOINT_EVERY, ...cpStats, ...cpStatsMore },
       perOrderMs: m.orders ? Number((m.verifyMs / m.orders).toFixed(3)) : 0,
@@ -976,8 +1066,8 @@ export function createMiner({
     return server;
   }
 
-  const api = { shard: String(shard), address: account.address, start, stop, status, serve, proveFill, get state() { return state; }, quorum, rewards, verifier: v, finalBook,   // state: a getter — start() replaces it (a discarded journal, the native book)
-                get index() { return index; }, get epoch() { return epoch; }, get bookHash() { return lastBookHash; }, get stalled() { return stalled; },
+  const api = { shard: String(shard), address: account.address, prepare, start, stop, status, serve, proveFill, get state() { return state; }, quorum, rewards, verifier: v, finalBook,   // state: a getter — start() replaces it (a discarded journal, the native book)
+                get prepared() { return prepared; }, get index() { return index; }, get epoch() { return epoch; }, get bookHash() { return lastBookHash; }, get stalled() { return stalled; }, get sealed() { return sealed; },
                 get lastVote() { return lastVote; }, metrics: () => ({ ...m }) };
   return api;
 }

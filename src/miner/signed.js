@@ -201,14 +201,16 @@ export function createSigned({ dir = null, shard, address, keep = 128, fsync = f
    *   anyone who can write to the topic could otherwise stop this miner voting on any batch they liked.
    * The read is exact (log.js readExact), so a short page is retried or THROWS: a miner that could not read what it
    * signed cannot promise to sign once, and does not start. Only a completed read moves the offset on.
+ * `abort()` true at a page boundary ends the read with an error (a miner stopping mid-read): nothing is marked read.
    */
-  async function catchUp(log, topic, { recover, page = 2000, retries = 3, retryMs = 500 } = {}) {
+  async function catchUp(log, topic, { recover, page = 2000, retries = 3, retryMs = 500, abort = null } = {}) {
     const t0 = Date.now();
     const r = await rangeOf(log, topic);
     const from = Math.max(r.low, st.scannedTo); st.scannedFrom = from;
     const me = lower(address);
     let at = from;
     while (at < r.high) {
+      if (abort && abort()) throw new Error(`the read of ${topic} was stopped at offset ${at} of ${r.high} (the miner is stopping)`);
       const rows = await readExact(log, topic, at, Math.min(page, r.high - at), { range: r, retries, retryMs });
       if (!rows.length) throw new Error(`the votes topic ${topic} returned nothing at offset ${at} of ${r.high}`);
       for (const { value: x } of rows) {

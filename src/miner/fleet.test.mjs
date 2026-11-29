@@ -28,6 +28,26 @@ test('parseShards and shardsOfMarkets name shards the way the sequencer does', (
   assert.deepEqual(shardsOfMarkets(undefined), []); assert.deepEqual(shardsOfMarkets('nope'), []);
 });
 
+test('shard generations: a row naming its shard is followed when it is a generation of the market\'s OWN base; a foreign or malformed one falls back to the legacy name', () => {
+  const rows = [{ market: 19102, outcome: 0, shard: '19102.g2' }, { market: 19102, outcome: 1, shard: '19102.g2' }, { market: 20105, outcome: 0 }, { market: 19260, outcome: 0, shard: '19261.g2' },
+    { market: 19261, outcome: 0, shard: '19261.g1' }, { market: 7, outcome: 0, shard: 7 }, { market: 8, outcome: 0, shard: '8' }];
+  assert.deepEqual(shardsOfMarkets(rows), ['7', '8', '19102.g2', '19260', '19261', '20105']);
+  // by outcome: the engine names `market-outcome.gN`; a market-wide name is not the book's own base
+  assert.deepEqual(shardsOfMarkets([{ market: 5, outcome: 1, shard: '5-1.g3' }, { market: 5, outcome: 0, shard: '5.g2' }], { byOutcome: true }), ['5-0', '5-1.g3']);
+});
+
+test('shard generations: the engine re-anchors a market — the fleet starts `<base>.g2` at the next poll and lets the sealed generation go', async () => {
+  const { make } = fakeMiners(); const made = new Map();
+  let answer = { markets: [{ market: 19102, outcome: 0, shard: '19102', gen: 1 }, { market: 20105, outcome: 0 }] };
+  const fleet = createFleet({ newMiner: (s) => { const m = make(s); made.set(s, m); return m; }, engineUrl: 'http://engine.test', pollMs: 0, stopAfter: 1, fetchImpl: async () => ({ ok: true, json: async () => answer }), logger: () => {} });
+  await fleet.start();
+  assert.deepEqual(fleet.shards().sort(), ['19102', '20105']);
+  answer = { markets: [{ market: 19102, outcome: 0, shard: '19102.g2', gen: 2 }, { market: 20105, outcome: 0 }] };
+  await fleet.reconcile();
+  assert.deepEqual(fleet.shards().sort(), ['19102.g2', '20105']); assert.ok(made.get('19102').stopped); assert.ok(made.get('19102.g2').started);
+  await fleet.stop();
+});
+
 /// a fake miner that records its life and answers status() like miner.js does
 const fakeMiners = () => {
   const log = [];
@@ -444,4 +464,139 @@ test('L3_SHARDS is never divided away: an explicitly named shard stays', async (
   await fleet.reconcile();
   assert.ok(fleet.shards().includes('7'), 'the operator asked for this one by name');
   await fleet.stop();
+});
+
+// ---- the signing-record catch-ups of a fleet's first start ---------------------------------------------------------
+// A miner's first start on the sign-once build reads its shard's whole votes topic (signed.js catchUp) before it may
+// vote; inside start(), one shard after another, that was ~40 minutes for 25 shards on 2026-11-29. The fleet now runs
+// those reads L3_CATCHUP_CONCURRENCY (4) at a time — and no shard may vote, or even subscribe, before its OWN record is
+// complete. These pin both, and that a later start reads only what was written since.
+import { votesTopic } from './log.js';
+import { voteDigestOf } from './merkle.js';
+import { accountFromKey, signDigest as signFast } from './sign.js';
+
+/// `n` votes this key signed for indexes far above anything sealed here (so none of them is a batch it meets again),
+/// and `others` records of other miners, interleaved, in the votes topic of `shard`
+async function seedVotes(log, shard, account, { n, others }) {
+  const rows = []; const me = account.address.toLowerCase(); const every = Math.ceil((n + others) / n); let mine = 0;
+  for (let k = 0; k < n + others; k++) {
+    const own = k % every === 0 && mine < n;
+    const v = { shard, epoch: 0, index: 100000 + k, claimed: '0x' + '0a'.repeat(32), batchRoot: '0x' + '0a'.repeat(32), ordersRoot: '0x' + '0b'.repeat(32), fillsRoot: '0x' + '0c'.repeat(32), bookHash: ZERO32,
+      seqTo: 0, fills: 0, ops: 0, ok: true, why: null, at: 1, miner: own ? me : '0x' + (k % 3 + 1).toString(16).padStart(2, '0').repeat(20), sig: '0x' + '11'.repeat(65) };
+    if (own) { v.sig = await signFast(account, voteDigestOf(v)); mine++; }
+    rows.push(v);
+  }
+  await log.appendMany(votesTopic(shard), rows);
+  return mine;
+}
+
+test('a fleet\'s first start runs the signing-record catch-ups 4 at a time, and no shard subscribes or votes before its OWN record is complete; a slow one holds back only itself; a later start reads only what is new', async () => {
+  const dir = tmp('catchup'); const base = createFileLog({ dir: path.join(dir, 'log'), pollMs: 2 });
+  const seq = privateKeyToAccount(generatePrivateKey());
+  const key = generatePrivateKey(); const account = accountFromKey(key);
+  const domain = BOOK_DOMAIN(46630, '0x' + '11'.repeat(20));
+  const verifier = createVerifier({ domain, workers: 0 });
+  const SHARDS = ['61', '62', '63', '64', '65', '66', '67', '68'], HELD = '62';
+  const high = {};
+  for (const s of SHARDS) {
+    assert.equal(await seedVotes(base, s, account, { n: 40, others: 4200 }), 40);    // three pages of 2000 each
+    high[s] = (await base.range(votesTopic(s))).high;
+    const b = { shard: s, epoch: 0, index: 0, seqFrom: 0, seqTo: 0, prevRoot: ZERO32, ordersRoot: ordersRootOf([]), fillsRoot: fillsRootOf([]), bookHash: ZERO32, ops: [] };
+    b.batchRoot = batchRootOf(b); b.sig = await signDigest(seq, b.batchRoot);
+    await base.append(ordersTopic(s), b);
+  }
+  // the log every miner is handed: a votes-topic page takes 15 ms (a broker's round trip), HELD's pages wait for a
+  // gate, and every subscription and vote is checked against that shard's signing record at the moment it happens
+  const made = new Map(), violations = [], events = [];
+  let inflight = 0, peakReads = 0, release; const gate = new Promise((r) => { release = r; });
+  const shardOf = (t) => String(t).split('.').slice(1).join('.');
+  const complete = (s) => { const m = made.get(s); return !!(m && m.prepared && m.status().signed.scannedTo >= high[s]); };
+  const voted = (t) => { const s = shardOf(t); if (String(t).startsWith('votes.')) { events.push(`vote ${s}`); if (!complete(s)) violations.push(`${s} voted before its signing record was complete`); } };
+  const log = { ...base,
+    async read(t, from, limit, opts = {}) {
+      if (String(t).startsWith('votes.') && opts.exact) {
+        inflight++; peakReads = Math.max(peakReads, inflight);
+        try { await sleep(15); if (shardOf(t) === HELD) await gate; return await base.read(t, from, limit, opts); } finally { inflight--; }
+      }
+      return base.read(t, from, limit, opts);
+    },
+    async subscribe(t, from, h, o) { const s = shardOf(t); events.push(`sub ${s}`); if (!complete(s)) violations.push(`${s} subscribed to ${t} before its signing record was complete`); return base.subscribe(t, from, h, o); },
+    async append(t, msg) { voted(t); return base.append(t, msg); },
+    async appendMany(t, msgs) { voted(t); return base.appendMany(t, msgs); },
+  };
+  const newMiner = (shard) => { const m = createMiner({ shard, log, account, domain, dir: path.join(dir, 'journal'), verifier, sequencers: [seq.address], threshold: 1, watchVotes: true, env: { CHAIN_ID: '46630', L3_CHECKPOINT_BATCHES: '0' }, logger: () => {} }); made.set(shard, m); return m; };
+  const fleet = createFleet({ static: SHARDS, address: account.address, logger: () => {}, env: {}, newMiner });
+  const starting = fleet.start();
+  // every shard but HELD comes up and votes on its batch while HELD's read is still waiting
+  const others = SHARDS.filter((s) => s !== HELD);
+  await until(() => others.every((s) => fleet.status().shards[s]?.votes === 1), 30000);
+  assert.equal(fleet.shards().includes(HELD), false, 'the shard whose catch-up is not done was started');
+  assert.equal(events.some((e) => e.endsWith(` ${HELD}`)), false, `the held shard touched its log: ${events.join(', ')}`);
+  assert.equal(made.get(HELD).prepared, false);
+  release(); await starting;
+  await until(() => fleet.status().shards[HELD]?.votes === 1, 10000);
+  const st = fleet.status();
+  assert.deepEqual(violations, [], violations.join('\n'));
+  assert.equal(st.catchup.concurrency, 4, 'the default concurrency is 4');
+  assert.ok(st.catchup.peak <= 4 && peakReads <= 4, `more than 4 catch-ups at once (pool ${st.catchup.peak}, reads ${peakReads})`);
+  assert.ok(st.catchup.peak >= 2 && peakReads >= 2, `the catch-ups did not overlap (pool ${st.catchup.peak}, reads ${peakReads})`);
+  assert.equal(st.catchup.done, SHARDS.length); assert.equal(st.catchup.failed, 0);
+  for (const s of SHARDS) {
+    const sg = made.get(s).status().signed;
+    assert.equal(sg.scannedFrom, 0); assert.equal(sg.scanned, high[s]); assert.equal(sg.fromLog, 40, `${s}: took ${sg.fromLog} of its 40 votes from the log`);
+  }
+  await fleet.stop();
+
+  // a later start: the record is on disk, so each catch-up reads what was written since (the one vote per shard)
+  made.clear(); violations.length = 0; events.length = 0; peakReads = 0;
+  for (const s of SHARDS) high[s] = (await base.range(votesTopic(s))).high;
+  const again = createFleet({ static: SHARDS, address: account.address, logger: () => {}, env: { L3_CATCHUP_CONCURRENCY: '2' }, newMiner });
+  await again.start();
+  for (const s of SHARDS) {
+    const sg = made.get(s).status().signed;
+    assert.equal(sg.existed, true);
+    assert.ok(sg.scannedFrom >= high[s] - 1 && sg.scanned <= 1, `${s}: the later start read ${sg.scanned} record(s) from ${sg.scannedFrom} (the topic ends at ${high[s]})`);
+    assert.equal(sg.fromLog, 0);
+  }
+  assert.deepEqual(violations, []);
+  assert.ok(again.status().catchup.peak <= 2, 'L3_CATCHUP_CONCURRENCY is the bound');
+  await again.stop(); await base.close(); await verifier.close();
+});
+
+test('a fleet stopped while catch-ups are running stops the miners it made and never started', async () => {
+  const { make } = fakeMiners();
+  const made = []; let release; const gate = new Promise((r) => { release = r; });
+  const fleet = createFleet({ static: ['a', 'b', 'c', 'd', 'e', 'f'], logger: () => {}, env: {}, catchupConcurrency: 2,
+    newMiner: (s) => { const m = make(s); m.prepared = false; m.prepare = async () => { await gate; m.prepared = true; }; const st = m.start; m.start = async () => { assert.equal(m.prepared, true, `${s} started before its prepare ended`); return st(); }; made.push(m); return m; } });
+  const starting = fleet.start();
+  await sleep(20);
+  assert.equal(fleet.status().catchup.running, 2);
+  const stopping = fleet.stop(); release(); await stopping; await starting;
+  assert.ok(made.every((m) => m.stopped || !m.started), 'a miner it made was left running');
+  assert.ok(made.filter((m) => !m.started).every((m) => m.stopped), 'a miner made and never started was not stopped');
+});
+
+test('the rule does not rest on the fleet: a miner\'s own start() subscribes to nothing and sends nothing until its signing record has caught up', async () => {
+  const dir = tmp('own-start'); const base = createFileLog({ dir: path.join(dir, 'log'), pollMs: 2 });
+  const seq = privateKeyToAccount(generatePrivateKey()); const account = accountFromKey(generatePrivateKey());
+  const domain = BOOK_DOMAIN(46630, '0x' + '11'.repeat(20)); const verifier = createVerifier({ domain, workers: 0 });
+  await seedVotes(base, '71', account, { n: 5, others: 50 });
+  const b = { shard: '71', epoch: 0, index: 0, seqFrom: 0, seqTo: 0, prevRoot: ZERO32, ordersRoot: ordersRootOf([]), fillsRoot: fillsRootOf([]), bookHash: ZERO32, ops: [] };
+  b.batchRoot = batchRootOf(b); b.sig = await signDigest(seq, b.batchRoot); await base.append(ordersTopic('71'), b);
+  const touched = []; let release; const gate = new Promise((r) => { release = r; });
+  const log = { ...base,
+    async read(t, from, limit, opts = {}) { if (String(t).startsWith('votes.') && opts.exact) await gate; return base.read(t, from, limit, opts); },
+    async subscribe(t, from, h, o) { touched.push(`sub ${t}`); return base.subscribe(t, from, h, o); },
+    async append(t, msg) { touched.push(`append ${t}`); return base.append(t, msg); },
+    async appendMany(t, msgs) { touched.push(`append ${t}`); return base.appendMany(t, msgs); },
+  };
+  const m = createMiner({ shard: '71', log, account, domain, dir: path.join(dir, 'journal'), verifier, sequencers: [seq.address], threshold: 1, watchVotes: true, env: { CHAIN_ID: '46630', L3_CHECKPOINT_BATCHES: '0' }, logger: () => {} });
+  const starting = m.start();
+  await sleep(150);
+  assert.deepEqual(touched, [], 'the miner touched its log before its signing record was complete');
+  assert.equal(m.prepared, false);
+  release(); await starting;
+  assert.equal(m.prepared, true); assert.equal(m.status().signed.fromLog, 5);
+  await until(() => m.status().votes === 1, 5000);
+  await m.stop(); await base.close(); await verifier.close();
 });
