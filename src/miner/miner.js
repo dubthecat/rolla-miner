@@ -51,6 +51,7 @@ import { ordersTopic, votesTopic } from './log.js';
 import { createCommitState } from './commit-state.js';
 import { parseShard, genesisRootOf, sealDigestOf, isSealOf, GEN_CAP, RULES_CAP, LAYOUT_CAP, rulesOf, thresholdFor, isParentOf, isLayoutParent, isLayoutSuccessor } from './generation.js';
 import { coreBookFactory, coreRoots, coreStats } from './native-core.js';
+import { createDiskProbe, floorOf, below, mbOf } from './disk.js';
 
 const lower = (a) => String(a || '').toLowerCase();
 const RULESET_1 = Object.freeze({ version: 1, finalAt: 'vote', capsSigned: false, threshold: 'configured' });
@@ -236,7 +237,7 @@ export async function bookFactory({ env = process.env, dir = null, logger = null
 export function createMiner({
   shard, log, account, domain = null, dir = null, newBook = null, verifier = null, workers = null,
   sequencers = null, grantOf = null, watchVotes = true, threshold = 2, staleMs = 30000, commit = null,
-  bookL3 = null, tamper = null, onBatch = null, onVote = null, logger: logFn = console.log, env = process.env, build = undefined,
+  bookL3 = null, tamper = null, onBatch = null, onVote = null, logger: logFn = console.log, env = process.env, build = undefined, disk = null,
 } = {}) {
   if (!shard) throw new Error('a miner needs a shard');
   if (!log) throw new Error('a miner needs a log');
@@ -305,6 +306,15 @@ export function createMiner({
   // what this miner has signed, per index (signed.js): consulted before every signature, written before every send
   const signed = createSigned({ dir, shard, address, keep: Number(env.L3_SIGNED_KEEP || 128), fsync: env.L3_SIGNED_FSYNC === '1', logger: logFn });
 
+  // THE DISK GUARD (disk.js). A full miner disk once forked shards for good (2026-11-11: journals and signing records
+  // could not be written, and the miners came back replaying truncated journals). Below L3_MINER_DISK_FLOOR_MB (128;
+  // 0 turns it off) on this miner's volume a batch is not applied and nothing is signed: the miner STALLS with the
+  // reason on /healthz (stalledDisk) instead of writing a journal line or a signing record it might lose — a stalled
+  // miner is one vote short, a miner with a torn record can equivocate. The fleet re-arms it once space is freed.
+  // `disk`: a probe shared by the fleet's miners (else one on `dir`, cached 5 s).
+  const DISK_FLOOR = floorOf(env, 'L3_MINER_DISK_FLOOR_MB', 128);
+  const diskProbe = DISK_FLOOR ? (disk || (dir ? createDiskProbe({ dir, ttlMs: 5000 }) : null)) : null;
+  let stalledDisk = false;
   let jBatches = null, jVotes = null;
   if (dir) { fs.mkdirSync(dir, { recursive: true }); jBatches = path.join(dir, `${shard}.batches.jsonl`); jVotes = path.join(dir, `${shard}.votes.jsonl`); }
   // A journal grew without bound, and a hot shard shows what that costs: 19092's pair reached 78 MB and was still
@@ -519,6 +529,10 @@ export function createMiner({
     const bi = Number(batch.index);
     if (Number.isInteger(bi) && bi <= index) return;                         // already applied: at-least-once
     if (stalled) return;
+    if (diskProbe) {
+      const d = diskProbe.check();
+      if (below(d, DISK_FLOOR)) { m.diskStalls = (m.diskStalls || 0) + 1; stalledDisk = true; stalled = `disk nearly full: ${mbOf(d.free)} free (${d.usedPct}% used), under the floor of ${mbOf(DISK_FLOOR)} (L3_MINER_DISK_FLOOR_MB) — batch ${bi} is not applied and nothing is signed until space is freed (a full miner disk forks shards for good); the fleet re-arms this shard once it is`; logFn(`[l3miner] ${shard}: ${stalled}`); return; }
+    }
     if (!Number.isInteger(bi) || bi < 0 || !HEX32.test(String(batch.batchRoot))) { ignore(off, `it carries no batch index and root (index ${JSON.stringify(batch.index)})`); return; }
     // the sequencer's own signature over the root it claims: without it this is not a batch (see ignore())
     if (allowSeq) {
@@ -1072,7 +1086,7 @@ export function createMiner({
   const healthy = () => !stalled && m.dissents === 0 && votesRetry.length === 0 && (sealed || m.lastAt === 0 || lagSeconds() * 1000 < staleMs * 20);   // a sealed chain is closed, not lagging
   function status() {
     return {
-      shard: String(shard), miner: account.address, build: BUILD || null, caps: [GEN_CAP, RULES_CAP, LAYOUT_CAP], generation: GEN, rules: RULES.version, threshold: FINAL_AT_FINALITY ? THRESHOLD : threshold, finalsPending: finalsQ.length, sealed, log: log.kind, index, epoch, offset, stalled,
+      shard: String(shard), miner: account.address, build: BUILD || null, caps: [GEN_CAP, RULES_CAP, LAYOUT_CAP], generation: GEN, rules: RULES.version, threshold: FINAL_AT_FINALITY ? THRESHOLD : threshold, finalsPending: finalsQ.length, sealed, log: log.kind, index, epoch, offset, stalled, stalledDisk, diskStalls: m.diskStalls || 0, diskFloor: DISK_FLOOR,
       resting: state.size, bookHash: lastBookHash, prevRoot, finalBook,
       // why it dissents, by cause, and the last one with both sides; what it passed over; what it would not sign twice
       dissentsBy: { ...dissentsBy }, lastDissent, lastIgnored, selfContradiction: contradiction, signed: signed.stats(), prepared, votesPausedAt: votesPaused,
@@ -1159,7 +1173,7 @@ export function createMiner({
   }
 
   const api = { shard: String(shard), address: account.address, prepare, start, stop, status, serve, proveFill, get state() { return state; }, quorum, rewards, verifier: v, finalBook,   // state: a getter — start() replaces it (a discarded journal, the native book)
-                get prepared() { return prepared; }, get index() { return index; }, get epoch() { return epoch; }, get bookHash() { return lastBookHash; }, get stalled() { return stalled; }, get sealed() { return sealed; },
+                get prepared() { return prepared; }, get index() { return index; }, get epoch() { return epoch; }, get bookHash() { return lastBookHash; }, get stalled() { return stalled; }, get stalledDisk() { return stalledDisk; }, get sealed() { return sealed; },
                 get lastVote() { return lastVote; }, metrics: () => ({ ...m }) };
   return api;
 }

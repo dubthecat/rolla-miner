@@ -137,11 +137,15 @@ export function createBook() {
     } else if (top > seq) seq = top;       // older checkpoints: the best that can be inferred
     return rows.length;
   }
+  /// advance the counter by n without touching the resting set: what a COMPACTED journal's `skip` line replays in place
+  /// of the add/cancel lines it removed (engine/l3/compact.js) — every number they spent stays spent, so every later
+  /// order and fill is numbered exactly as it was (a fill's id is maker:taker:seq)
+  function skip(n) { const k = Number(n); if (!Number.isInteger(k) || k < 0) throw new Error(`skip: ${n}`); seq += k; return seq; }
   /// what a taker would get right now, without touching the book (for quotes)
   function preview(buy, price, size) {
     const far = buy ? asks : bids, farPrices = buy ? askPrices : bidPrices; let left = size, cost = 0n, n = 0;
     for (const p of farPrices) { if (buy ? p > price : p < price) break; for (let r = far.get(p).head; r && left > 0n; r = r.next) { const s = r.remaining < left ? r.remaining : left; left -= s; cost += s * p; n++; } if (left === 0n) break; }
     return { filled: size - left, cost, fills: n, avg: size - left > 0n ? cost / (size - left) : null };
   }
-  return { add, cancel, depth, best, get, orders, restore, preview, get size() { return byHash.size; }, get seq() { return seq; } };
+  return { add, cancel, depth, best, get, orders, restore, preview, skip, get size() { return byHash.size; }, get seq() { return seq; } };
 }

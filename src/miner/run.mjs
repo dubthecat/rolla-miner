@@ -68,6 +68,7 @@ import { bindSigner } from './sign.js';
 import { createLog } from './log.js';
 import { createMiner, buildId } from './miner.js';
 import { createFleet, parseShards } from './fleet.js';
+import { createDiskProbe } from './disk.js';
 import { createVerifier } from './verify.js';
 import { BOOK_DOMAIN, DESK_ABI } from '../desk.js';
 
@@ -183,6 +184,7 @@ const mainFleet = async () => {
   // pool per shard would be N pools on a machine sized for one
   const verifier = createVerifier({ domain, workers, logger: (m) => log('info', String(m)) });
   let theLog = null;
+  const fleetDisk = dir ? createDiskProbe({ dir, ttlMs: 5000 }) : null;
   const fleet = createFleet({
     static: fleetShards, engineUrl: engineUrl || null, pollMs, byOutcome, address: account.address, build, env, logger: (m) => log('info', String(m)),
     // the journal dir, so the fleet can reclaim the journals of shards it no longer mines: nothing removed them and
@@ -195,7 +197,9 @@ const mainFleet = async () => {
     journalDir: dir || null,
     journalRetainDays: Math.max(0, Number(env.L3_JOURNAL_RETAIN_DAYS ?? 2)),
     journalSweepMs: Math.max(60000, Number(env.L3_JOURNAL_SWEEP_MS ?? 6 * 3600000)),
-    newMiner: (s) => createMiner({ shard: s, log: theLog, account, domain, dir, grantOf, verifier, sequencers, threshold, bookL3, env, logger: (m) => log('info', String(m), { shard: String(s) }) }),
+    // one disk probe for the whole fleet (disk.js): the miners stall under L3_MINER_DISK_FLOOR_MB, the fleet sweeps and re-arms
+    disk: fleetDisk,
+    newMiner: (s) => createMiner({ shard: s, log: theLog, account, domain, dir, grantOf, verifier, sequencers, threshold, bookL3, env, disk: fleetDisk, logger: (m) => log('info', String(m), { shard: String(s) }) }),
   });
   if (!/^0x[0-9a-fA-F]{40}$/.test(bookL3 || '')) log('warn', 'PREDICT_BOOK_L3 is unset: votes carry no finality signature, so this miner never counts towards an on-chain attestation');
   if (!sequencers.length) log('warn', 'L3_SEQUENCERS is empty: batches are accepted from any signer');

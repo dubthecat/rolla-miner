@@ -48,6 +48,7 @@ import { shardsFor } from './assign.js';
 import { parseShard } from './generation.js';
 import fs from 'node:fs';
 import path from 'node:path';
+import { createDiskProbe, floorOf, below, mbOf } from './disk.js';
 
 /// `L3_SHARDS=13805,13839` → ['13805', '13839'] (deduplicated, trimmed, in order)
 export const parseShards = (s) => [...new Set(String(s || '').split(',').map((x) => x.trim()).filter(Boolean))];
@@ -93,7 +94,7 @@ export function shardsOfMarkets(markets, { byOutcome = false } = {}) {
  *   address          the miner's address, for /healthz and the metric labels
  */
 export function createFleet({ newMiner, static: staticShards = [], engineUrl = null, pollMs = 60000, byOutcome = false, fetchImpl = globalThis.fetch, logger: logFn = console.log, address = '', pollTimeoutMs = 15000, journalDir = null, journalRetainDays = 7, journalSweepMs = 6 * 3600000, now = Date.now, env = process.env,
-  build = null, stopAfter = null, maxStarts = null, acceptUnloaded = null, rearmMs = null, rearmMaxMs = null, rearmCheckMs = null, signedRetainDays = null, catchupConcurrency = null } = {}) {
+  build = null, stopAfter = null, maxStarts = null, acceptUnloaded = null, rearmMs = null, rearmMaxMs = null, rearmCheckMs = null, signedRetainDays = null, catchupConcurrency = null, disk = null } = {}) {
   if (typeof newMiner !== 'function') throw new Error('a fleet needs newMiner(shard)');
   // a shard leaves only after this many GOOD polls in a row without it (L3_MARKETS_STOP_AFTER), and one poll starts at
   // most this many new engine-listed shards (L3_MARKETS_MAX_STARTS; 0: no cap) — see the header for what both stop
@@ -132,8 +133,22 @@ export function createFleet({ newMiner, static: staticShards = [], engineUrl = n
   // those 458 files, 798 MB of the 958 MB, belonged to shards whose markets had left the engine's snapshot entirely.
   // The age test is the second half: a shard dropped and re-listed within the window keeps its journal and resumes by
   // replay rather than re-reading the log.
-  const jstats = { sweeps: 0, removed: 0, freedBytes: 0, kept: 0, lastAt: null, lastRemoved: 0, error: null };
-  function sweepJournals() {
+  const jstats = { sweeps: 0, removed: 0, freedBytes: 0, kept: 0, lastAt: null, lastRemoved: 0, error: null, emergencies: 0 };
+  // THE DISK (disk.js): the volume the journals live on, judged every time it is asked (cached 5 s). Under
+  // L3_MINER_DISK_FLOOR_MB the miners stall instead of voting (miner.js) and /healthz says why; the fleet answers with
+  // an EMERGENCY SWEEP: the journals, checkpoints and forensic copies of every shard it does not mine go at once, age
+  // or not — a shard not mined has no reader, and the cost of being wrong is one log re-read. The signing records are
+  // NEVER swept early (losing one is the one way an honest miner can sign twice). L3_MINER_DISK_WARN_PCT (85) marks
+  // /healthz `disk.warn` before that.
+  const DISK_FLOOR = floorOf(env, 'L3_MINER_DISK_FLOOR_MB', 128);
+  const DISK_WARN_PCT = Math.max(1, Number(env.L3_MINER_DISK_WARN_PCT || 85));
+  const diskProbe = disk || (journalDir ? createDiskProbe({ dir: journalDir, ttlMs: 5000 }) : null);
+  function diskView() {
+    if (!diskProbe) return null;
+    const d = diskProbe.check();
+    return { dir: d.dir, ok: d.ok, free: d.free, total: d.total, usedPct: d.usedPct, floor: DISK_FLOOR, low: below(d, DISK_FLOOR), warn: d.usedPct != null && d.usedPct >= DISK_WARN_PCT, error: d.error };
+  }
+  function sweepJournals({ emergency = false } = {}) {
     if (!journalDir) return jstats;
     // Judge by INTENT, not by what has started. `miners` fills in one shard at a time and a shard takes the better
     // part of a minute to come up (its journal is replayed op by op), so on a fleet of 163 shards the first reconcile
@@ -158,13 +173,14 @@ export function createFleet({ newMiner, static: staticShards = [], engineUrl = n
         if (!forensic && keep.has(shard)) { kept++; continue; }     // mined, or about to be: its journal is live
         const full = path.join(journalDir, f);
         let st; try { st = fs.statSync(full); } catch { continue; }
-        if (st.mtimeMs > (m[2] === 'signed' ? t0 - SIGNED_RETAIN_DAYS * 86400000 : cutoff)) { kept++; continue; }   // dropped only recently: it may be re-listed
+        // an emergency (the disk is under its floor) takes what is not mined whatever its age — never a signing record
+        if (!(emergency && m[2] !== 'signed') && st.mtimeMs > (m[2] === 'signed' ? t0 - SIGNED_RETAIN_DAYS * 86400000 : cutoff)) { kept++; continue; }   // dropped only recently: it may be re-listed
         try { fs.unlinkSync(full); removed++; freed += st.size; } catch { }
       }
     } catch (e) { jstats.error = e.message; logFn(`[l3fleet] journal sweep failed: ${e.message}`); return jstats; }
-    jstats.sweeps++; jstats.removed += removed; jstats.freedBytes += freed; jstats.kept = kept;
+    jstats.sweeps++; jstats.removed += removed; jstats.freedBytes += freed; jstats.kept = kept; if (emergency) jstats.emergencies++;
     jstats.lastAt = new Date(t0).toISOString(); jstats.lastRemoved = removed;
-    if (removed) logFn(`[l3fleet] journal sweep: ${removed} file(s) of unmined shards older than ${journalRetainDays} d removed, ${Math.round(freed / 1e6)} MB freed, ${kept} kept`);
+    if (removed || emergency) logFn(`[l3fleet] journal sweep${emergency ? ' (EMERGENCY: the disk is under its floor — unmined shards\' files go whatever their age, signing records excepted)' : ''}: ${removed} file(s) of unmined shards${emergency ? '' : ` older than ${journalRetainDays} d`} removed, ${Math.round(freed / 1e6)} MB freed, ${kept} kept`);
     return jstats;
   }
   let timer = null, jtimer = null, rtimer = null, stopping = false, started = false, chain = Promise.resolve(), ready = false;
@@ -343,8 +359,18 @@ export function createFleet({ newMiner, static: staticShards = [], engineUrl = n
   function rearmPass() {
     chain = chain.then(async () => {
       if (stopping) return;
+      // under the disk floor: sweep first (once a pass), and leave disk-stalled shards stalled until there is room
+      const dv = diskView(); const low = !!(dv && dv.low);
+      if (low && journalDir && (!stats.lastEmergencyAt || now() - stats.lastEmergencyAt > 60000)) { stats.lastEmergencyAt = now(); sweepJournals({ emergency: true }); }
       for (const [shard, e] of [...miners]) {
         const why = e.miner.stalled || null;
+        if (why && e.miner.stalledDisk) {
+          // a DISK stall is not a fault of the shard: no backoff, re-armed as soon as the disk is above its floor again
+          if (low || (dv && !dv.ok)) continue;
+          stats.rearms++; stats.diskRearms = (stats.diskRearms || 0) + 1; const source = e.source;
+          await stopShard(shard, `stalled on a full disk, which has room again — re-arming`); if (stopping) return;
+          await startShard(shard, source); continue;
+        }
         let r = rearms.get(shard);
         if (!why) {
           // it ran clean for longer than it last waited: the next stall starts the backoff over
@@ -424,7 +450,7 @@ export function createFleet({ newMiner, static: staticShards = [], engineUrl = n
              resent: (s.resent || 0) + (s.resentAtBoot || 0), unsent: s.signed ? s.signed.unsent : null,
              rearms: r ? r.n : 0, nextRearmAt: r && r.nextAt ? new Date(r.nextAt).toISOString() : null, missingPolls: missing.get(shard) || 0,
              checkpoint: s.checkpoint ? { source: s.checkpoint.source, ownVerdict: s.checkpoint.ownVerdict, lastIndex: s.checkpoint.lastIndex } : null,
-             resting: s.resting, lagSeconds: s.lagSeconds, votesPending: s.votesPending, voteBacklog, journalBytes: s.journalBytes ?? null, journalCapped: s.journalCapped ?? null,
+             stalledDisk: !!s.stalledDisk, resting: s.resting, lagSeconds: s.lagSeconds, votesPending: s.votesPending, voteBacklog, journalBytes: s.journalBytes ?? null, journalCapped: s.journalCapped ?? null,
              finalIndex: e.miner.quorum ? e.miner.quorum.finalIndex : null, halted, errors: s.errors };
   }
   function status() {
@@ -435,13 +461,15 @@ export function createFleet({ newMiner, static: staticShards = [], engineUrl = n
     // which is how the fleet ended up on three different images. Not started, or an engine we have never reached, is
     // still a 503: then we genuinely do not know what we are supposed to be mining.
     const up = started && (!url || stats.lastPollOk > 0);
-    const shards = {}; let ok = up;
+    const disk = diskView();
+    const shards = {}; let ok = up && !(disk && disk.low);   // a disk under its floor is a 503: its miners are not voting
     for (const [shard, e] of miners) { const st = shardStatus(shard, e); shards[shard] = st; if (!st.ok) ok = false; }
     // `build`: which code this is (L3_BUILD, else the package version) — a fleet on two images looked like one fleet
     return { ok, starting: up && !ready, miner: address, build: build || null, shards, count: miners.size, static: fixed, assign: { ...astats }, engine: url ? { url, listed: stats.listed, lastPoll: stats.lastPoll, lastPollOk: stats.lastPollOk, polls: stats.polls, pollErrors: stats.pollErrors, lastPollError: stats.lastPollError, pollMs,
                goodPolls: stats.goodPolls, lastGoodPoll: stats.lastGoodPoll, badPolls: stats.badPolls, lastBadPoll: stats.lastBadPoll, stopAfter: STOP_AFTER, maxStarts: MAX_STARTS, startsDeferred: stats.startsDeferred } : null,
              started: stats.started, stopped: stats.stopped, startFailures: stats.startFailures, rearms: stats.rearms, ready, uptime: process.uptime(), catchup: { ...cstats },
-             journals: journalDir ? { dir: journalDir, retainDays: journalRetainDays, ...jstats } : null };
+             journals: journalDir ? { dir: journalDir, retainDays: journalRetainDays, ...jstats } : null,
+             disk: disk ? { ...disk, why: disk.low ? `the disk has ${mbOf(disk.free)} free, under the floor of ${mbOf(disk.floor)} (L3_MINER_DISK_FLOOR_MB): the miners stopped applying and voting rather than risk a record they cannot write; the fleet swept the files of unmined shards and re-arms them once there is room` : disk.warn ? `the disk is ${disk.usedPct}% full` : null } : null };
   }
   const healthy = () => status().ok;
   /// is the PROCESS doing its job — started, which run.mjs does only once the log is connected? Nothing about soundness.
@@ -487,6 +515,7 @@ export function createFleet({ newMiner, static: staticShards = [], engineUrl = n
       g('rewards_micro', l, s.rewards?.accrued ?? 0, 'microRolla accrued in the open epoch, not yet in a closed rewardsRoot');
     }
     g('fleet_shards', me, miners.size, 'shards this process is mining');
+    { const dv = diskView(); if (dv && dv.ok) { g('disk_free_bytes', me, dv.free, 'bytes free on the journal volume'); g('disk_used_pct', me, dv.usedPct, 'percent of the journal volume used'); g('disk_low', me, dv.low ? 1 : 0, '1 when the volume is under L3_MINER_DISK_FLOOR_MB and the miners stall instead of voting'); } }
     g('fleet_static_shards', me, fixed.length, 'shards pinned by L3_SHARDS');
     g('fleet_listed_shards', me, stats.listed.length, 'shards the engine lists at /v1/l3/markets');
     g('fleet_polls_total', me, stats.polls, 'engine polls');
@@ -521,6 +550,6 @@ export function createFleet({ newMiner, static: staticShards = [], engineUrl = n
     return server;
   }
 
-  const api = { start, stop, reconcile, rearmPass, status, healthy, live, metricsText, serve, shards: () => [...miners.keys()], minerOf: (s) => miners.get(String(s))?.miner || null, sweepJournals: sweepNow, stats, get ready() { return ready; } };
+  const api = { start, stop, reconcile, rearmPass, status, healthy, live, metricsText, serve, shards: () => [...miners.keys()], minerOf: (s) => miners.get(String(s))?.miner || null, sweepJournals: sweepNow, disk: diskView, stats, get ready() { return ready; } };
   return api;
 }
