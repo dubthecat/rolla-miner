@@ -6,11 +6,16 @@
 // commit.js is the specification (its bytes are merkle.js's). If these two disagree, the C++ is wrong.
 //
 //   node commit_diff.mjs [seed] [count]        (default: seeds 3 and 5 at 100,000 ops, run in parallel)
+//   node commit_diff.mjs --addon [...]         …and at every checkpoint the IN-PROCESS addon's root over the same resting
+//                                              set (native-core.js nativeRestingRoot: keccak.hpp's permutation inside
+//                                              rollbook.node) against merkle.js's bookHashRef — 256-bit prices, sizes and
+//                                              (side, price, seq) collisions included
 import { spawn, spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createCommitTree, verifyCommitProof, encodeCommitProof } from '../../src/miner/commit.js';
-import { hex, bytes } from '../../src/miner/merkle.js';
+import { hex, bytes, bookHashRef } from '../../src/miner/merkle.js';
+import { loadCore, nativeRestingRoot, CORE } from '../../src/miner/native-core.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const SELF = fileURLToPath(import.meta.url);
@@ -47,12 +52,16 @@ function workload(seed, count, js) {
     if (i % 1000 === 0 || i === count) {
       const probe = live.length ? live[(rnd() * live.length) | 0].hash : null;
       lines.push('?'); if (probe) lines.push(`p ${probe.slice(2)}`);
-      checkpoints.push({ op: i, root: js.root(), size: js.size, acc, probe, proof: probe ? js.proof(probe) : null });
+      checkpoints.push({ op: i, root: js.root(), size: js.size, acc, probe, proof: probe ? js.proof(probe) : null, live: ADDON ? live.map((o) => ({ ...o })) : null });
     }
   }
   return { lines, checkpoints };
 }
 
+let ADDON = null;
+const canonical = (orders) => [...orders].sort((a, b) => (a.buy === b.buy
+  ? (a.price === b.price ? (Number(a.seq) - Number(b.seq) || (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0)) : (a.price < b.price ? -1 : 1))
+  : (a.buy ? 1 : -1)));
 function one(seed, count) {
   const js = createCommitTree();
   const t0 = Date.now(); const { lines, checkpoints } = workload(seed, count, js); const tjs = Date.now() - t0;
@@ -79,19 +88,31 @@ function one(seed, count) {
       proofs++;
     }
   }
+  let addonChecked = 0;
+  if (ADDON) for (const c of checkpoints) {
+    const want = bookHashRef(c.live), got = nativeRestingRoot(ADDON, canonical(c.live));
+    if (got !== want) { if (bad === 0) console.log(`  seed ${seed} op ${c.op}: the addon's resting root ${got} · merkle.js ${want}`); bad++; }
+    addonChecked++;
+  }
+  if (ADDON) console.log(`  addon: the resting root of ${addonChecked} checkpoints through rollbook.node ${bad ? 'checked' : 'equal to merkle.js bookHashRef'}`);
   const last = checkpoints[checkpoints.length - 1];
   console.log(`seed ${seed} · ${count.toLocaleString()} ops · ${checkpoints.length} checkpoints, ${proofs} proofs · js ${tjs} ms (${(tjs * 1000 / count).toFixed(0)} µs/op, ${js.keccaks.toLocaleString()} keccaks) · native ${tcc} ms incl. spawn · final size ${last.size} root ${last.root.slice(0, 18)}…`);
   console.log(`  roots ${bad ? 'DIFFER' : 'IDENTICAL'} at every checkpoint, sizes and accepted counts ${bad ? 'checked' : 'equal'}, proofs ${bad ? 'checked' : 'byte-identical and verified'}`);
   return bad ? 1 : 0;
 }
 
-const argv = process.argv.slice(2);
+let argv = process.argv.slice(2);
+if (argv[0] === '--addon') {
+  argv = argv.slice(1);
+  ADDON = loadCore();
+  if (!ADDON) { console.error(`the addon is not built: ${CORE.why}`); process.exit(2); }
+}
 if (argv[0] === '--one') process.exit(one(Number(argv[1]), Number(argv[2])));
 if (argv.length) process.exit(one(Number(argv[0]), Number(argv[1] || 100000)));
 // the default: two seeds, each in its own process, so the JavaScript side runs in parallel
 const cases = [[3, 100000], [5, 100000]];
 const results = await Promise.all(cases.map(([seed, count]) => new Promise((resolve) => {
-  const p = spawn(process.execPath, [SELF, '--one', String(seed), String(count)], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const p = spawn(process.execPath, [SELF, ...(ADDON ? ['--addon'] : []), '--one', String(seed), String(count)], { stdio: ['ignore', 'pipe', 'inherit'] });
   let out = ''; p.stdout.on('data', (d) => { out += d; });
   p.on('close', (code) => resolve({ seed, code, out }));
 })));

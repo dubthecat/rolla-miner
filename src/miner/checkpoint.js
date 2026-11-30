@@ -341,6 +341,7 @@ export async function verifyAgainstLog(log, shard, snap, { threshold = 2, orders
   const agreed = new Set();
   for (const { value: v } of votes) {
     if (!v || Number(v.index) !== index) continue;
+    if (v.t === 'final') continue;                         // a rule-set-2 finality record, not a vote
     if (v.ok === false) continue;
     if (String(v.batchRoot) !== String(batch.batchRoot)) continue;
     if (v.miner) agreed.add(String(v.miner).toLowerCase());

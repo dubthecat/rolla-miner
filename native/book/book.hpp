@@ -103,8 +103,21 @@ class Book {
   /// a taker crosses the far side FIFO at the maker's price; what is left rests unless IOC. The fills of this
   /// call live in fills() until the next add(). noexcept: the only allocating paths (slab, id table and tick
   /// array growth) are taken outside steady state and abort rather than throw.
-  AddResult add(u64 id, u64 user, bool buy, i64 tick, u128 size, u32 flags) noexcept;
+  AddResult add(u64 id, u64 user, bool buy, i64 tick, u128 size, u32 flags) noexcept { return add(id, user, buy, tick, size, flags, false, 0); }
+  /// the same with an explicit REMAINING (`rem`): what is left of a partly filled order a shard generation's genesis
+  /// carries over (docs/L3-MINERS.md §7.4) — matcher.js's `add({ …, remaining })`. The order keeps its signed `size`;
+  /// it matches, rests and is refused (post-only) with `rem`. Exactly matcher.js: no bound is checked here (the
+  /// shard state refuses a rem outside (0, size] before it gets this far), a rem of 0 is sequenced and rests nothing.
+  /// With has_rem false the transcript hash is the one it always was, so every existing journal replays unchanged.
+  AddResult add(u64 id, u64 user, bool buy, i64 tick, u128 size, u32 flags, bool has_rem, u128 rem) noexcept;
   CancelResult cancel(u64 id) noexcept;
+  /// put back ONE resting order exactly as it was — its id, sizes, flags and the sequence number it was accepted
+  /// with (matcher.js restore()). Call in ascending seq: each lands at the tail of its level, which is what puts the
+  /// FIFO back in price-time order. No fills, no sequence number spent, nothing in the transcript hash. false: a
+  /// sentinel or duplicate id, a tick outside the domain, a remaining of 0 or above the size, or a full slab.
+  bool restore_order(u64 id, u64 user, bool buy, i64 tick, u128 size, u128 remaining, u32 flags, u64 seq) noexcept;
+  /// the book's own counter, where a checkpoint says it was (cancels and fills spend numbers no resting order shows)
+  void set_seq(u64 s) noexcept { seq_ = s; }
 
   const Fill* fills() const noexcept { return fills_.data(); }
   size_t fill_count() const noexcept { return fills_.size(); }
@@ -205,6 +218,11 @@ void*    book_new_ex(int64_t tick_size, int64_t tick_cap, int64_t tick_limit, ui
 void     book_free(void* b);
 /// 0 on success (out->reason says what happened), -1 on a null handle
 int32_t  book_add(void* b, uint64_t id, uint64_t user, int32_t buy, int64_t tick, uint64_t size_lo, uint64_t size_hi, uint32_t flags, BookAddOut* out);
+/// book_add with an explicit remaining (a genesis carry, Book::add's has_rem form)
+int32_t  book_add_rem(void* b, uint64_t id, uint64_t user, int32_t buy, int64_t tick, uint64_t size_lo, uint64_t size_hi, uint64_t rem_lo, uint64_t rem_hi, uint32_t flags, BookAddOut* out);
+/// Book::restore_order / set_seq: 1 restored, 0 refused
+int32_t  book_restore_order(void* b, uint64_t id, uint64_t user, int32_t buy, int64_t tick, uint64_t size_lo, uint64_t size_hi, uint64_t rem_lo, uint64_t rem_hi, uint32_t flags, uint64_t seq);
+void     book_set_seq(void* b, uint64_t seq);
 int32_t  book_cancel(void* b, uint64_t id, BookOrderOut* out);
 /// fills of the last book_add, up to max; returns how many were copied
 int32_t  book_fills(void* b, BookFill* out, int32_t max);

@@ -32,9 +32,10 @@ import { createLog, ordersTopic, votesTopic, rangeOf, readExact, shortRead, enco
 import { rewardsFromEnv } from './rewards.js';
 import { serializeL3Order, BOOK_DOMAIN } from '../desk.js';
 import { readState, writeState } from '../state-file.js';
-import { shardName, parseShard, genesisRootOf, sealDigestOf, isSealOf, GEN_CAP } from './generation.js';
+import { shardName, parseShard, genesisRootOf, sealDigestOf, isSealOf, GEN_CAP, RULES_CAP, LAYOUT_CAP, rulesOf, thresholdFor, RULES_MAX, isLayoutSuccessor } from './generation.js';
 import { recoverDigestSigner } from './verify.js';
 import { voteDigestOf } from './merkle.js';
+import { coreRoots } from './native-core.js';
 
 const lower = (a) => String(a || '').toLowerCase();
 
@@ -65,18 +66,28 @@ const lower = (a) => String(a || '').toLowerCase();
  *                 NOT part of batchRoot, because rewards depend on votes that arrive after the batch is sealed
  *                 (docs/L3-MINERS.md §6a).
  *   onEpoch       (epochDigest, batch) => void, at an epoch boundary — what a validator attests
+ *   native        the in-process native core (native-core.js, docs/L3-NATIVE-BOOK.md §12): ordersRoot, fillsRoot and
+ *                 batchRoot computed by the addon, and — for a state this sequencer makes itself — the C++ book. The
+ *                 same words as merkle.js by construction; anything the addon declines is merkle.js's. Default
+ *                 L3_NATIVE_SEQ=1; without the addon, one log line and the JavaScript path.
  */
 export function createSequencer({
   shard, log, account, state = null, batchMs = 60, batchMax = 500, epochBatches = 20, sealMode = 'timer', lingerMs = 5,
   sealEmpty = false, onSealed = null, onEpoch = null, rewardsRoot = null, logger: logFn = console.log, newBook = null,
   appendBytes = 6 << 20,   // one append request carries as many sealed batches as fit under this (the broker's limit is 8 MiB on rolla-l3-broker)
   tailRetries = 2, tailRetryMs = 500,   // resume()'s exact read of the log's tail: how often it is tried again before the resume fails
+  native = null, nativeBook = null,
 } = {}) {
   if (!shard) throw new Error('a sequencer needs a shard');
   if (!log) throw new Error('a sequencer needs a log');
   if (!account?.address) throw new Error('a sequencer needs an account');
   const { adaptive, lingerMs: linger } = sealConfig(sealMode, lingerMs);
-  const st = state || createShardState({ newBook, logger: logFn });
+  const NATIVE = native == null ? process.env.L3_NATIVE_SEQ === '1' : !!native;
+  const NR = NATIVE ? coreRoots({ logger: logFn, what: 'L3_NATIVE_SEQ' }) : null;
+  // the C++ book too, unless L3_NATIVE_BOOK=0 (or nativeBook: false): from JavaScript it is not faster per op than
+  // matcher.js (docs/L3-NATIVE-BOOK.md §12.3) — the roots are where native pays — so the book is a choice of its own
+  const NATIVE_BOOK = NATIVE && (nativeBook == null ? process.env.L3_NATIVE_BOOK !== '0' : !!nativeBook);
+  const st = state || createShardState({ newBook, logger: logFn, native: NATIVE_BOOK });
   const ownState = !state;    // a state the sequencer made is the sequencer's to close (its books, its commit tree)
   if (typeof st.bookHash !== 'function') throw new Error('a sequencer state needs bookHash()');
   const topic = ordersTopic(shard);
@@ -185,8 +196,7 @@ export function createSequencer({
     const ops = take.ops, fills = take.fills;
     const atEpochEnd = epochBatches > 0 && (index + 1) % epochBatches === 0;
     const t1 = process.hrtime.bigint();
-    const ordersRoot = ordersRootOf(ops);
-    const fillsRoot = fillsRootOf(fills);
+    const [ordersRoot, fillsRoot] = NR ? NR.both(ops, fills) : [ordersRootOf(ops), fillsRootOf(fills)];
     const bookHash = atEpochEnd ? (take.bookHash || st.bookHash()) : ZERO32;
     m.rootMs += Number(process.hrtime.bigint() - t1) / 1e6;
     const rw = atEpochEnd && rewardsRoot ? (rewardsRoot() || null) : null;
@@ -196,7 +206,7 @@ export function createSequencer({
       rewardsRoot: rw?.root || ZERO32, rewardsEpoch: rw && rw.epoch >= 0 ? rw.epoch : -1,
       ops, ...(take.genesis ? { genesis: take.genesis } : {}), at: Date.now(), sequencer: account.address, batchRoot: ZERO32, sig: '0x',
     };
-    batch.batchRoot = batchRootOf(batch);
+    batch.batchRoot = NR ? NR.batch(batch) : batchRootOf(batch);
     // advance the chain BEFORE awaiting anything: the next batch's prevRoot is this one's root, whatever
     // happens to the append
     const thisIndex = index, thisEpoch = epoch;
@@ -370,6 +380,7 @@ export function createSequencer({
     async flush() { await sealSoon(); await chain; await settled(); return chain; },
     status: () => ({ shard: String(shard), index, epoch, prevRoot, open: open.ops.length + queued.reduce((n, b) => n + b.ops.length, 0), queued: queued.length, pending: pending.length, retry: retry.length, ready,
                      batchMs, batchMax, epochBatches, seal: adaptive ? 'adaptive' : 'timer', lingerMs: adaptive ? linger : null, ...m, perBatchMs: m.batches ? Number((m.sealMs / m.batches).toFixed(3)) : 0,
+                     native: NATIVE ? { roots: NR ? NR.stats() : null } : null,
                      state: st.stat ? st.stat() : { seq: st.seq } }),      // the rig's adapter has no books of its own to report
     async stop() { stopped = true; if (timer) { clearTimeout(timer); timer = null; } if (soon) { clearImmediate(soon); soon = null; } try { await chain; await settled(); } catch {} if (ownState) { try { st.close?.(); } catch {} } },
   };
@@ -395,7 +406,8 @@ export function sealConfig(mode = 'timer', lingerMs = 5) {
  *   status()                                 for /v1/l3/status
  *   stop()
  *
- * Finality arrives through `onFinal({ slot, index, shard, batch, votes, finalSigs })`, and a fork through
+ * Finality arrives through `onFinal({ slot, index, shard, batch, votes, finalSigs, stamps })` — `stamps`: the agreeing
+ * votes' unsigned hop stamps (T6/T7) and arrival times, or null (quorum.js stampsOf) — and a fork through
  * `onFork(f)`. One sequencer and one quorum per shard; a shard is one market by default (L3_SHARD_BY=outcome
  * gives a shard per book instead, for a market hot enough to deserve it).
  *
@@ -422,7 +434,7 @@ export function sealConfig(mode = 'timer', lingerMs = 5) {
 export function createSequencerRig({
   env = process.env, dir = null, account = null, logger: logFn = console.log,
   onFinal = null, onFork = null, onEpoch = null, newBook = null, resumeFrom = null,
-  booksOf = null, recOf = null, swapBook = null, retirableOf = null, now = Date.now, log: logGiven = null, finalDomain = undefined,
+  booksOf = null, recOf = null, swapBook = null, retirableOf = null, now = Date.now, log: logGiven = null, finalDomain = undefined, layoutOf = null,
 } = {}) {
   const acct = account || (env.OPERATOR_KEY ? privateKeyToAccount(env.OPERATOR_KEY.startsWith('0x') ? env.OPERATOR_KEY : '0x' + env.OPERATOR_KEY) : null);
   if (!acct) throw new Error('the L3 sequencer needs OPERATOR_KEY');
@@ -440,6 +452,11 @@ export function createSequencerRig({
   // how long a shard's quorum may stay held (see boot) when the votes topic cannot say where it ends
   const HOLD_MS = Math.max(1000, Number(env.L3_QUORUM_HOLD_MS ?? 600000) || 600000);
   const byOutcome = env.L3_SHARD_BY === 'outcome';
+  // L3_NATIVE_SEQ=1 (native-core.js): the sequencer's roots are the addon's, and every book this rig builds — the boot
+  // replay's, whose matchers are swapped into the engine's books, and a genesis shadow's — is the in-process C++ book,
+  // so the engine keeps matching natively after a reconcile. Unlike bookd (L3_NATIVE) it can be swapped and restored.
+  const NATIVE_SEQ = env.L3_NATIVE_SEQ === '1';
+  const NATIVE_SEQ_BOOK = NATIVE_SEQ && env.L3_NATIVE_BOOK !== '0';   // the books too (L3_NATIVE_BOOK=0: the roots only)
   const batchMs = Number(env.L3_BATCH_MS || 60), batchMax = Number(env.L3_BATCH_MAX || 500), epochBatches = Number(env.L3_EPOCH_BATCHES || 20);
   // ---------------------------------------------------------------- shard generations (docs/L3-MINERS.md §7.4)
   // A market whose chain can never finalize continues on a NEW chain: `<base>.g<N>` (generation.js). Which generation a
@@ -450,45 +467,120 @@ export function createSequencerRig({
   //   the SEAL record at the tail of the parent's orders topic, signed by this sequencer: a boot that meets it does not
   //     sequence there, adopts the successor and boots that instead.
   // `base` is today's shard string; generation 1 IS the base, so every shard that was never re-anchored is unchanged.
-  const baseOf = (market, outcome) => (byOutcome ? `${Number(market)}-${Number(outcome)}` : String(Number(market)));
   const GEN_FILE = path.join(logDir, 'generations.json');
   const gens = new Map();       // base → { gen, shard, parent, parentIndex, parentRoot, parentFinal, at, by, reason, fills, state, genesisRoot, carried, partial, seal, sealed, history }
+  // PER-MARKET LAYOUT (docs/L3-MINERS.md §7.8): the markets sequenced as one shard PER OUTCOME while the rig's default is
+  // one shard per market (L3_SHARD_BY unset). market → { layout: 'outcome', gen, from, parentIndex, parentRoot,
+  // parentFinal, at, by, reason, fills, outcomes, seal, sealed }. `gen` 1 is a market CREATED that way (its recipe's
+  // l3Layout, through `layoutOf`); gen N ≥ 2 is a live market SWITCHED by a re-anchor whose successors are its outcome
+  // shards `<m>-<o>.g<N>` and whose sealed parent is `from` (the market-wide chain). Kept in generations.json beside the
+  // bases, so the decision is never taken twice: a market's layout only ever moves from 'market' to 'outcome'.
+  const layouts = new Map();
   {
-    const { data, from } = readState(GEN_FILE, { v: 1, shards: {} });
+    const { data, from } = readState(GEN_FILE, { v: 1, shards: {}, layouts: {} });
     for (const [base, e] of Object.entries((data && data.shards) || {})) { const p = e && parseShard(e.shard); if (p && p.base === base && p.gen === Number(e.gen) && p.gen >= 2) gens.set(base, e); }
+    for (const [m, e] of Object.entries((data && data.layouts) || {})) if (e && /^(0|[1-9]\d*)$/.test(m) && ((e.layout === 'outcome' && Number.isInteger(Number(e.gen)) && Number(e.gen) >= 1) || e.layout === 'market')) layouts.set(m, e);
     if (from === 'bak') logFn(`[l3rig] ${GEN_FILE} did not read; the shard generations come from its backup (${gens.size})`);
     else if (gens.size) logFn(`[l3rig] shard generations: ${[...gens.values()].map((e) => e.shard).join(', ')}`);
+    const outs = [...layouts].filter(([, e]) => e.layout === 'outcome').map(([m]) => m);
+    if (outs.length) logFn(`[l3rig] markets sequenced as one shard per outcome: ${outs.join(', ')}`);
   }
-  const saveGens = () => writeState(GEN_FILE, { v: 1, shards: Object.fromEntries(gens) });
-  const genOf = (base) => Number(gens.get(String(base))?.gen) || 1;
-  const shardOf = (market, outcome) => { const b = baseOf(market, outcome); return shardName(b, genOf(b)); };
+  const saveGens = () => writeState(GEN_FILE, { v: 1, shards: Object.fromEntries(gens), ...(layouts.size ? { layouts: Object.fromEntries(layouts) } : {}) });
+  // a market's layout, decided once: by the global switch, by generations.json, or — the first time the rig names a shard
+  // of the market — by its recipe (`layoutOf(market)` → 'outcome' | 'market' | null while the market is unknown). An
+  // 'outcome' answer is persisted; an answer for a market the rig has ALREADY sequenced as one shard is refused (the
+  // switch of a live market is a re-anchor, never a silent rename) and that refusal is persisted too (`layout: 'market'`,
+  // by 'guard': a market created with the flag while an engine without this feature ran, then traded on one shard).
+  // Plain 'market' answers are kept for the process only.
+  const decided = new Map();    // market → boolean (outcome layout?)
+  function outcomeLayout(market) {
+    if (byOutcome) return true;
+    const k = String(Number(market));
+    const L0 = layouts.get(k); if (L0) return L0.layout === 'outcome';
+    const d = decided.get(k); if (d !== undefined) return d;
+    let want = null; try { want = typeof layoutOf === 'function' ? layoutOf(Number(market)) : null; } catch { want = null; }
+    if (want == null) return false;                       // an unknown market: asked again next time, nothing decided
+    let out = want === 'outcome';
+    if (out && (gens.has(k) || shards.has(k) || hints.has(k))) {
+      logFn(`[l3rig] market ${k} asks for one shard per outcome but is already sequenced as shard ${shardName(k, genOf(k))}: it stays one shard until it is re-anchored with layout 'outcome'`);
+      out = false; layouts.set(k, { layout: 'market', by: 'guard', at: Date.now(), reason: 'its recipe asks for one shard per outcome, but it was already sequenced as one shard' }); saveGens();
+    }
+    if (out) {
+      layouts.set(k, { layout: 'outcome', gen: 1, from: null, parentIndex: -1, parentRoot: ZERO32, parentFinal: -1, at: Date.now(), by: 'recipe', reason: 'created with l3Layout: outcome', fills: null, outcomes: null, seal: null, sealed: null });
+      if (!saveGens()) { layouts.delete(k); logFn(`[l3rig] ${GEN_FILE} could not be written: market ${k} is not given one shard per outcome now (asked again on its next book)`); return false; }
+      logFn(`[l3rig] market ${k}: one shard per outcome book (its recipe), ${k}-<outcome>`);
+    }
+    decided.set(k, out);
+    return out;
+  }
+  const baseOf = (market, outcome) => (outcomeLayout(market) ? `${Number(market)}-${Number(outcome)}` : String(Number(market)));
+  /// the generation an outcome base starts at because its market was switched to the outcome layout (else 1)
+  const layoutGenOf = (p) => { if (!p || p.outcome == null || byOutcome) return 1; const L = layouts.get(String(p.market)); return L && L.layout === 'outcome' ? Number(L.gen) || 1 : 1; };
+  /// the rule-set a market's LAYOUT SWITCH opted its outcome shards into (`rules` on its record; 1 when it did not)
+  const layoutRulesOf = (p) => { if (!p || p.outcome == null || byOutcome) return 1; const L = layouts.get(String(p.market)); return L && L.layout === 'outcome' && Number(L.gen) >= 2 ? Number(L.rules) || 1 : 1; };
+  const genOf = (base) => Math.max(Number(gens.get(String(base))?.gen) || 1, layoutGenOf(parseShard(base)));
+  /// the shard string a base is on NOW: its generation entry's own string (which carries its rule-set) when that entry is
+  /// the base's current generation; else the generation its market's layout switch started it at, under the rule-set the
+  /// switch chose; else the base
+  const curShard = (base) => {
+    const e = gens.get(String(base)), g = genOf(base);
+    if (e && typeof e.shard === 'string' && Number(e.gen) === g) return e.shard;
+    return shardName(base, g, g >= 2 ? layoutRulesOf(parseShard(base)) : 1);
+  };
+  const rulesNow = (base) => { const p = parseShard(curShard(base)); return p ? p.rules : 1; };
+  const shardOf = (market, outcome) => curShard(baseOf(market, outcome));
+  // the number of miners that may vote (rule-set 2's BFT threshold needs it): the allowlist, else L3_QUORUM_N
+  const quorumN = () => allow.length || Number(env.L3_QUORUM_N) || 0;
+  /// a market learnt to be on the outcome layout from one of its outcome shards at generation `gen` (the broker's topics,
+  /// a seal, the engine's journal): recorded as the switch it was. Never lowers a generation, never undoes a layout.
+  function noteLayout(market, gen, how, from = null, rules = 1) {
+    const k = String(Number(market)), L = layouts.get(k);
+    if (byOutcome || (L && L.layout === 'outcome' && Number(L.gen) >= gen)) return false;
+    layouts.set(k, { layout: 'outcome', gen, rules: Number(rules) || 1, from: from || (L && L.layout === 'outcome' && L.from) || curShard(k), parentIndex: -1, parentRoot: ZERO32, parentFinal: -1, at: Date.now(), by: how, reason: `discovered (${how})`, fills: null, outcomes: null, seal: null, sealed: null });
+    decided.delete(k);
+    saveGens();
+    logFn(`[l3rig] market ${k} is sequenced as one shard per outcome from generation ${gen}, learnt from the ${how}: its market-wide chain is sealed and will not be sequenced by this rig`);
+    return true;
+  }
   /// a later generation of `base` learnt from the broker, a seal or the engine's journal: the base moves to it (never back)
   function noteGeneration(shard, how) {
-    const p = parseShard(shard); if (!p || p.gen <= genOf(p.base)) return false;
+    const p0 = parseShard(shard);
+    if (p0 && p0.outcome != null && p0.gen >= 2 && !byOutcome) noteLayout(p0.market, p0.gen, how, null, p0.rules);
+    const p = p0; if (!p || p.gen <= genOf(p.base)) return false;
     const prev = gens.get(p.base) || null;
-    gens.set(p.base, { gen: p.gen, shard: String(shard), parent: shardName(p.base, p.gen - 1), parentIndex: -1, parentRoot: ZERO32, parentFinal: -1, at: Date.now(), by: how, reason: `discovered (${how})`, fills: null,
+    gens.set(p.base, { gen: p.gen, shard: String(shard), parent: prev && prev.gen === p.gen - 1 ? prev.shard : shardName(p.base, p.gen - 1, p.gen - 1 >= 2 ? p.rules : 1), parentIndex: -1, parentRoot: ZERO32, parentFinal: -1, at: Date.now(), by: how, reason: `discovered (${how})`, fills: null,
       state: 'discovered', genesisRoot: null, carried: null, partial: null, seal: null, sealed: null, history: prev ? [...(prev.history || []), { gen: prev.gen, shard: prev.shard, at: prev.at, reason: prev.reason, genesisRoot: prev.genesisRoot }] : [] });
     saveGens();
     logFn(`[l3rig] ${p.base} is on generation ${p.gen} (${shard}), learnt from the ${how}: the earlier generation is sealed and will not be sequenced by this rig`);
     return true;
   }
-  /// a shard whose base has moved on to a later generation: sealed, never booted, never sequenced by this rig
-  const superseded = (shard) => { const p = parseShard(shard); return !!p && p.gen < genOf(p.base); };
+  /// a shard whose base has moved on to a later generation — or a market-wide chain whose market was switched to one shard
+  /// per outcome at a later generation: sealed, never booted, never sequenced by this rig
+  const superseded = (shard) => {
+    const p = parseShard(shard); if (!p) return false;
+    if (p.gen < genOf(p.base)) return true;
+    if (p.outcome == null && !byOutcome) { const L = layouts.get(String(p.market)); if (L && L.layout === 'outcome' && Number(L.gen) >= 2 && p.gen < Number(L.gen)) return true; }
+    return false;
+  };
   // How many of the miners advertise a build that follows shard generations (`caps` in their votes, unsigned — generation.js
   // GEN_CAP): POST /v1/l3/regenerate refuses below the threshold, because a new chain no miner follows has no finality.
   // A miner counts when the newest vote seen from it carries the capability; the vote's signature is checked once per
   // change of that answer (a capability flag a third party pasted onto a copied vote counts for nothing).
   const allowSet = new Set(allow.map(lower));
-  const caps = new Map();       // miner → { at, gen, build, shard, verified }
+  // The same for the per-market layout (LAYOUT_CAP, docs/L3-MINERS.md §7.8): a layout switch needs `threshold` miners that
+  // accept an outcome shard's genesis naming the market-wide parent.
+  const caps = new Map();       // miner → { at, gen, layout, build, shard, verified }
   function noteCaps(v, shard) {
     if (!v || typeof v !== 'object' || typeof v.miner !== 'string' || typeof v.sig !== 'string') return;
     const who = lower(v.miner); if (allowSet.size && !allowSet.has(who)) return;
-    const at = Number(v.at) || 0, gen = Array.isArray(v.caps) && v.caps.includes(GEN_CAP);
+    if (v.t === 'final') return;                     // a rule-set-2 finality record, not a vote
+    const has = (c) => Array.isArray(v.caps) && v.caps.includes(c);
+    const at = Number(v.at) || 0, gen = has(GEN_CAP), rules2 = has(RULES_CAP), layout = has(LAYOUT_CAP);
     const had = caps.get(who); if (had && at < had.at) return;
-    if (had && had.gen === gen) { had.at = at; had.build = v.build || had.build; had.shard = shard; return; }
+    if (had && had.gen === gen && !!had.rules2 === rules2 && !!had.layout === layout) { had.at = at; had.build = v.build || had.build; had.shard = shard; return; }
     let signer = null; try { signer = recoverDigestSigner(voteDigestOf(v), v.sig); } catch { signer = null; }
     if (signer !== who) return;
-    caps.set(who, { at, gen, build: v.build || null, shard });
+    caps.set(who, { at, gen, rules2, layout, build: v.build || null, shard });
   }
 
   const shards = new Map();     // shard → { seq, quorum, sub, books, state, rewards, closedEpoch, deferred, reconcile }
@@ -521,13 +613,96 @@ export function createSequencerRig({
   // that one DECIDES which book the replay stands on. 'all' checks every one (a bookHash is ~28 ms at 1,000 resting
   // orders, and a 25,000-batch log has 1,250 of them: half a minute of one core, in the engine's event loop); 0, none.
   const COMMIT_WINDOW = String(env.L3_REPLAY_COMMIT_WINDOW ?? '') === 'all' ? Infinity : Math.max(0, Number(env.L3_REPLAY_COMMIT_WINDOW ?? Math.max(64, 4 * epochBatches)) || 0);
-  const bootQ = { running: 0, waiting: [], peak: 0, queuedPeak: 0 };
-  /// a slot to replay a log in: resolves to its release. First come, first served.
-  function bootSlot() {
-    const take = () => { bootQ.running++; if (bootQ.running > bootQ.peak) bootQ.peak = bootQ.running; let done = false; return () => { if (done) return; done = true; bootQ.running--; const next = bootQ.waiting.shift(); if (next) next(take()); }; };
-    if (bootQ.running < BOOT_CONCURRENCY) return Promise.resolve(take());
-    return new Promise((resolve) => { bootQ.waiting.push(resolve); if (bootQ.waiting.length > bootQ.queuedPeak) bootQ.queuedPeak = bootQ.waiting.length; });
+  // THE BOOT ORDER. Slots used to go first come, first served — and at the deploy of 2026-11-29 the first four to ask
+  // were big HALTED shards, each replaying a long log, while the small live shards the venue was actually trading on
+  // waited behind them and refused every order for ~12 minutes. A slot now goes to the best-ranked waiting shard:
+  //   1. a shard an ORDER is waiting on (prepare(book, { order: true })) — and such a shard may use up to
+  //      L3_BOOT_URGENT_EXTRA (2) slots beyond L3_BOOT_CONCURRENCY, so it never waits for a long replay to end;
+  //   2. a shard that costs nothing to boot (a generation that has moved on: it hands over without a replay);
+  //   3. a shard that was NOT halted when this rig last ran (boot-hints.json, below);
+  //   4. a shard with recent activity — an op within L3_BOOT_RECENT_MS (1 h) by the hints, or a trade in its books;
+  //   5. the smaller log first — its size from range() (asked, two at a time, for a shard still waiting after
+  //      L3_BOOT_PROBE_AFTER_MS, 1 s; negative: never), else the hints' last index, else the checkpoint's;
+  //   6. then the order they asked in.
+  // Slots are handed out one turn after they are asked for, so the burst of boots at engine start is ranked as a
+  // whole instead of the first four callers taking every slot. BOOT-HINTS: <log dir>/boot-hints.json, written every
+  // L3_BOOT_HINTS_MS (60 s) and at stop (lib/state-file.js) — per shard its last op time, whether its quorum was
+  // halted and its next batch index. A hint only orders the queue; it never decides what a boot does.
+  const URGENT_EXTRA = Math.max(0, Number(env.L3_BOOT_URGENT_EXTRA ?? 2));
+  const RECENT_MS = Math.max(0, Number(env.L3_BOOT_RECENT_MS ?? 3600000));
+  const HINTS_FILE = path.join(logDir, 'boot-hints.json');
+  const hints = new Map();      // shard → { lastOpAt, halted, index, at }
+  {
+    let data = null; try { data = readState(HINTS_FILE, { v: 1, shards: {} }).data; } catch { data = null; }
+    for (const [k, v] of Object.entries((data && data.shards) || {})) if (v && typeof v === 'object') hints.set(String(k), v);
   }
+  const bootQ = { running: 0, waiting: [], peak: 0, queuedPeak: 0, n: 0, order: [], urgent: 0, probes: 0, probing: 0 };
+  const cpIndexOf = (shard) => { if (!cpDir) return null; try { const c = checkpoint.read(cpDir, String(shard)); return c && Number.isFinite(Number(c.index)) ? Number(c.index) : null; } catch { return null; } };
+  /// the rank of a waiting boot (lower goes first) — see THE BOOT ORDER above
+  function bootRank(w, t = Date.now()) {
+    const s = w.s; if (!s) return [1, 1, 0, 1, 0, w.n];
+    const h = hints.get(s.shard) || {};
+    let act = Number(h.lastOpAt) || 0;
+    for (const b of s.books || []) { const tr = b && b.trades; const last = tr && tr.length ? Number(tr[tr.length - 1].at) || 0 : 0; if (last > act) act = last; }
+    const size = s.sizeHint != null ? s.sizeHint : Number.isFinite(Number(h.index)) ? Number(h.index) : (s.cpIndex != null ? s.cpIndex : 0);
+    return [s.urgentAt ? 0 : 1, superseded(s.shard) ? 0 : 1, h.halted ? 1 : 0, RECENT_MS && t - act < RECENT_MS ? 0 : 1, size, w.n];
+  }
+  const rankLess = (a, b) => { for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i] < b[i]; return false; };
+  let grantArmed = null;
+  const scheduleGrant = () => { if (!grantArmed) grantArmed = setImmediate(grantSlots); };
+  function grantSlots() {
+    grantArmed = null;
+    const t = Date.now();
+    while (bootQ.waiting.length) {
+      let bi = 0, br = bootRank(bootQ.waiting[0], t);
+      for (let i = 1; i < bootQ.waiting.length; i++) { const r = bootRank(bootQ.waiting[i], t); if (rankLess(r, br)) { bi = i; br = r; } }
+      const urgent = br[0] === 0;
+      if (bootQ.running >= BOOT_CONCURRENCY + (urgent ? URGENT_EXTRA : 0)) break;
+      const [w] = bootQ.waiting.splice(bi, 1);
+      bootQ.running++; if (bootQ.running > bootQ.peak) bootQ.peak = bootQ.running; if (urgent) bootQ.urgent++;
+      if (w.s) { bootQ.order.push(w.s.shard); if (bootQ.order.length > 200) bootQ.order.shift(); }
+      let done = false;
+      w.resolve(() => { if (done) return; done = true; bootQ.running--; scheduleGrant(); });
+    }
+    if (bootQ.waiting.length > bootQ.queuedPeak) bootQ.queuedPeak = bootQ.waiting.length;   // the boots that found every slot taken
+  }
+  const PROBE_AFTER_MS = Number(env.L3_BOOT_PROBE_AFTER_MS ?? 1000);
+  /// the size of a waiting shard's log, for the rank: range() — a metadata call, two at a time, never a replay
+  const probeQ = [];
+  function probeSize(s, impl) {
+    if (!impl || s.sizeHint != null || s.sizeProbe) return;
+    s.sizeProbe = true; probeQ.push(() => rangeOf(impl, s.seq.topic).then((r) => { s.sizeHint = Math.max(0, Number(r.high) - Number(r.low)) || 0; bootQ.probes++; }, () => { }));
+    pumpProbes();
+  }
+  function pumpProbes() {
+    while (bootQ.probing < 2 && probeQ.length) { const f = probeQ.shift(); bootQ.probing++; f().finally(() => { bootQ.probing--; pumpProbes(); scheduleGrant(); }); }
+  }
+  /// a slot to replay a log in: resolves to its release. `s`: the shard asking (ranked; null: last in line)
+  function bootSlot(s = null, impl = null) {
+    return new Promise((resolve) => {
+      if (s && s.cpIndex === undefined) s.cpIndex = cpIndexOf(s.shard);
+      const w = { s, resolve, n: bootQ.n++ }; bootQ.waiting.push(w);
+      // only a shard that is still waiting after L3_BOOT_PROBE_AFTER_MS has its log's size asked: a queue that drains
+      // at once costs the broker nothing extra
+      if (s && impl && PROBE_AFTER_MS >= 0) { const t = setTimeout(() => { if (bootQ.waiting.includes(w)) probeSize(s, impl); }, PROBE_AFTER_MS); t.unref?.(); }
+      scheduleGrant();
+    });
+  }
+  /// the hints for the next boot: every shard loaded now, plus what the file knew of the others (30 days)
+  let hintsAt = 0;
+  function saveHints() {
+    const t = Date.now(); const out = {};
+    for (const [k, v] of hints) if (t - (Number(v.at) || 0) < 30 * 86400000) out[k] = v;
+    for (const [k, s] of shards) {
+      let halted = false; try { halted = !!(s.quorum && s.quorum.halted); } catch { }
+      const prev = hints.get(k) || {};
+      out[k] = { lastOpAt: s.lastOpAt || Number(prev.lastOpAt) || 0, halted, index: s.seq && s.seq.ready ? s.seq.index : (Number.isFinite(Number(prev.index)) ? Number(prev.index) : null), at: t };
+    }
+    try { writeState(HINTS_FILE, { v: 1, at: t, shards: out }); hintsAt = t; } catch (e) { logFn(`[l3rig] could not write ${HINTS_FILE}: ${e.message}`); }
+  }
+  const HINTS_MS = Math.max(0, Number(env.L3_BOOT_HINTS_MS ?? 60000));
+  const htimer = HINTS_MS ? setInterval(() => { if (shards.size) saveHints(); }, HINTS_MS) : null;
+  htimer && htimer.unref?.();
 
   // ---------------------------------------------------------------- retirement
   // The broker keeps `orders.<market>` and `votes.<market>` for every market the venue has ever sequenced and
@@ -831,7 +1006,7 @@ export function createSequencerRig({
     // in between leave the resting set (and so the bookHash) alone often enough — a post-only order refused as
     // crossing spends a sequence number and rests nothing — while the per-book counters have moved
     if (snap.opsAt != null && Number(snap.opsAt) !== Number(snap.seq)) return refuse(`it was taken ${Number(snap.opsAt) - Number(snap.seq)} op(s) after its batch closed: the books' sequence counters had moved on`);
-    const state = createShardState({ commit: { mode: snap.commit || 'bookhash', native: false }, env, logger: logFn });
+    const state = createShardState({ commit: { mode: snap.commit || 'bookhash', native: false }, env, logger: logFn, native: NATIVE_SEQ_BOOK });
     try { checkpoint.restore(state, snap, { commitMode: state.commit.mode }); }
     catch (e) { try { state.close(); } catch { } return refuse(e.message); }
     return { state, at: h, batch: row.value };
@@ -851,7 +1026,7 @@ export function createSequencerRig({
     // numbered by a book the canonical chain alone does not produce, and the checkpoint is the one state that is
     // known to be the book a batch of this chain was sealed on (replayLog has the rest). One that can, may.
     if (!base && !cpTried && snap && (REPLAY_FROM_CP || chain || low > 0)) { base = await baseFromCheckpoint(impl, topic, shard, range, chain, snap, info); cpTried = true; }
-    const state = base ? base.state : createShardState({ commit: 'bookhash', env, logger: logFn });
+    const state = base ? base.state : createShardState({ commit: 'bookhash', env, logger: logFn, native: NATIVE_SEQ_BOOK });
     const start = base ? base.at.o + 1 : chain ? chain.head.o : low;
     let prev = base ? base.at : null, first = prev, last = base ? base.batch : null, lastOffset = base ? base.at.o : -1;
     let kind = base ? 'checkpoint' : 'log', batches = 0, ops = 0, bad = 0, foreign = 0, done = false, sealed = null;
@@ -915,7 +1090,7 @@ export function createSequencerRig({
    * last commitment its own tail carries, this is tried, and kept only if it does (replayLog).
    */
   async function replayAll(impl, topic, shard, range, chain, info, ctx = {}) {
-    const state = createShardState({ commit: 'bookhash', env, logger: logFn });
+    const state = createShardState({ commit: 'bookhash', env, logger: logFn, native: NATIVE_SEQ_BOOK });
     const snap = cpDir ? checkpoint.read(cpDir, shard) : null;
     const commit = newCommitments(ctx.mode != null && state.commit.mode === ctx.mode, range, chain), announce = [];
     let last = null, lastOffset = -1, batches = 0, ops = 0, bad = 0, first = null, cp = null, done = false, sealed = null;
@@ -958,7 +1133,7 @@ export function createSequencerRig({
         const snap = cpDir ? checkpoint.read(cpDir, shard) : null;
         const known = snap ? `this rig's own checkpoint for the shard is at batch ${snap.index}` : (ctx.want != null && ctx.want > 0) ? `finality has to resume at batch ${ctx.want}` : null;
         if (known) { info.state = 'vanished'; throw chainError(`${topic} reads as EMPTY, but ${known}: a sequencer resumed on this answer would seal index 0 over a chain that exists. The shard stays down until the log is there again`, 'L3_LOG_VANISHED'); }
-        return { state: createShardState({ commit: 'bookhash', env, logger: logFn }), last: null, lastOffset: -1, batches: 0, ops: 0, n: 0, range, chain: null, first: null, foreign: 0, base: 'log', exact: true, commit: newCommitments(false, range), cp: null, announce: [], covered: 0 };
+        return { state: createShardState({ commit: 'bookhash', env, logger: logFn, native: NATIVE_SEQ_BOOK }), last: null, lastOffset: -1, batches: 0, ops: 0, n: 0, range, chain: null, first: null, foreign: 0, base: 'log', exact: true, commit: newCommitments(false, range), cp: null, announce: [], covered: 0 };
       }
       let out;
       try { out = await replayOnce(impl, topic, shard, range, null, info, ctx); }
@@ -1120,6 +1295,7 @@ export function createSequencerRig({
     logDown.at = 0; logDown.error = null;
     await discover(logImpl);
     for (const base of gens.keys()) appendSeal(base).catch(() => { });   // a seal a crash (or a refusing log) left unwritten
+    for (const m of layouts.keys()) appendSeal(m, layouts).catch(() => { });
     return logImpl;
   }
   /// the broker's word on generations: the highest `orders.<base>.g<N>` it holds is where each base lives. Once per
@@ -1129,26 +1305,26 @@ export function createSequencerRig({
     if (!impl || typeof impl.topics !== 'function') return;
     try {
       const top = new Map();
-      for (const t of await impl.topics()) { const m = /^orders\.(.+)$/.exec(t); const p = m && parseShard(m[1]); if (p && p.gen > (top.get(p.base) || 1)) top.set(p.base, p.gen); }
-      for (const [base, g] of top) if (g > genOf(base) && noteGeneration(shardName(base, g), 'broker')) gstats.discovered++;
+      for (const t of await impl.topics()) { const m = /^orders\.(.+)$/.exec(t); const p = m && parseShard(m[1]); if (p && p.gen > ((top.get(p.base) || {}).gen || 1)) top.set(p.base, { gen: p.gen, shard: m[1] }); }
+      for (const [base, g] of top) if (g.gen > genOf(base) && noteGeneration(g.shard, 'broker')) gstats.discovered++;
       gstats.discoverError = null;
     } catch (e) { gstats.discoverError = e.message; logFn(`[l3rig] could not list the broker's topics to find shard generations (${e.message}); generations.json stands`); }
   }
   /// append a generation's SEAL to its parent's orders topic, once; a failure is retried in the background (the seal is
   /// the in-log fence, not the commit — generations.json and the successor's topic are)
   const SEAL_RETRY_MS = Math.max(100, Number(env.L3_SEAL_RETRY_MS || 30000));
-  async function appendSeal(base) {
-    const e = gens.get(base); if (!e || !e.seal || e.sealed) return false;
+  async function appendSeal(base, table = gens) {
+    const e = table.get(base); if (!e || !e.seal || e.sealed) return false;
     try {
       const impl = await ready();
       await impl.append(ordersTopic(e.parent), e.seal);
       e.sealed = true; e.sealedAt = Date.now(); saveGens(); gstats.sealsWritten++; gstats.sealError = null;
-      logFn(`[l3rig] ${e.parent}: sealed — the chain ends at batch ${e.parentIndex}; the market continues on ${e.shard}`);
+      logFn(`[l3rig] ${e.parent}: sealed — the chain ends at batch ${e.parentIndex}; the market continues on ${e.successors ? e.successors.join(', ') : e.shard}`);
       return true;
     } catch (err) {
       gstats.sealRetries++; gstats.sealError = err.message;
       logFn(`[l3rig] ${e.parent}: the seal could not be appended (${err.message}) — retrying in ${Math.round(SEAL_RETRY_MS / 1000)} s`);
-      if (!stopping) { const t = setTimeout(() => { appendSeal(base).catch(() => { }); }, SEAL_RETRY_MS); t.unref?.(); }
+      if (!stopping) { const t = setTimeout(() => { appendSeal(base, table).catch(() => { }); }, SEAL_RETRY_MS); t.unref?.(); }
       return false;
     }
   }
@@ -1166,7 +1342,7 @@ export function createSequencerRig({
   /// miner whose clock runs behind does not look silent). engine/l3/watch.js reads it to tell a silent miner and a
   /// mixed-build fleet from the votes alone, needing nothing from the miners' own endpoints.
   function noteVoter(s, v, r) {
-    if (!r || r.ok !== true || !v || typeof v.miner !== 'string') return;
+    if (!r || r.ok !== true || !v || typeof v.miner !== 'string' || v.t === 'final') return;
     const miner = v.miner.toLowerCase(), t = now(), va = Number(v.at);
     const at = s.hold && Number.isFinite(va) && va > 0 ? Math.min(va, t) : t, index = Number(v.index);
     if (!(s.voters instanceof Map)) s.voters = new Map();
@@ -1187,7 +1363,11 @@ export function createSequencerRig({
     if (shards.get(s.shard) === s) shards.delete(s.shard);
     const n = next && next !== s.shard ? shardFor(next) : null;
     const moved = s.deferred.splice(0);
-    if (n && moved.length) n.deferred.push(...moved);
+    // a market-wide chain whose market now has one shard per outcome: each deferred op goes to ITS book's shard (§7.8)
+    const P = parseShard(s.shard), N = next ? parseShard(next) : null;
+    if (n && moved.length && P && N && P.outcome == null && N.outcome != null) {
+      for (const d of moved) { const t = d && d.op && Number.isFinite(Number(d.op.outcome)) ? shardFor(shardOf(d.op.market ?? P.market, d.op.outcome)) : n; (t || n).deferred.push(d); }
+    } else if (n && moved.length) n.deferred.push(...moved);
     if (s.rearm) { clearTimeout(s.rearm); s.rearm = null; }
     if (s.hold && s.hold.timer) { clearTimeout(s.hold.timer); s.hold.timer = null; }
     s.seq.stop().catch(() => { }); try { s.sub && s.sub.close(); } catch { } try { s.state.close(); } catch { }
@@ -1199,7 +1379,7 @@ export function createSequencerRig({
   function verifiedSeal(v, shard) {
     if (!isSealOf(v, shard)) return null;
     const next = parseShard(v.shard), here = parseShard(shard);
-    if (!next || !here || next.base !== here.base || next.gen <= here.gen) return null;
+    if (!next || !here || !((next.base === here.base && next.gen > here.gen) || isLayoutSuccessor(shard, v.shard))) return null;
     let who = null; try { who = recoverDigestSigner(sealDigestOf({ parent: shard, successor: v.shard, index: v.index, root: v.root }), v.sig); } catch { }
     return who === lower(acct.address) ? v : null;
   }
@@ -1208,8 +1388,9 @@ export function createSequencerRig({
   /// the log already knows, plus `rem` where part of it has filled. Applied to a shadow of the miners' state machine,
   /// in the venue's commitment mode; every op must rest untouched at exactly what it claims. `exclude`: hashes about to be
   /// cancelled (a dry run). → { ops, shadow, books, partial, bytes, problems }. The caller closes the shadow.
-  function genesisPlan(base, { exclude = null } = {}) {
-    const engineBooks = (booksOf ? booksOf() : []).filter((b) => b && b.m && baseOf(b.market, b.outcome) === base)
+  function genesisPlan(base, { exclude = null, select = null } = {}) {
+    const pick = select || ((b) => baseOf(b.market, b.outcome) === base);
+    const engineBooks = (booksOf ? booksOf() : []).filter((b) => b && b.m && pick(b))
       .sort((a, b) => Number(a.market) - Number(b.market) || Number(a.outcome) - Number(b.outcome));
     const items = [], problems = []; let partial = 0;
     if (!swapBook) problems.push('the engine\'s books cannot be swapped (L3_NATIVE=1): a genesis needs the JS matcher');
@@ -1221,7 +1402,7 @@ export function createSequencerRig({
       if (BigInt(o.remaining) !== BigInt(rec.o.size)) { op.rem = String(BigInt(o.remaining)); partial++; }
       items.push({ op, want: BigInt(o.remaining) });
     }
-    const shadow = createShardState({ env, logger: logFn });
+    const shadow = createShardState({ env, logger: logFn, native: NATIVE_SEQ_BOOK });
     for (const b of engineBooks) shadow.bookFor(b.market, b.outcome);          // every book, empty ones too: its counter starts with the miners'
     items.forEach(({ op, want }, i) => {
       let r; try { r = shadow.apply(op); } catch (e) { problems.push(`op ${i} does not apply (${e.message})`); return; }
@@ -1239,18 +1420,29 @@ export function createSequencerRig({
   async function runGenesis(s, P) {
     const plan = genesisPlan(P.base);
     if (plan.problems.length) { try { plan.shadow.close(); } catch { } const e = new Error(`${s.shard}: the genesis cannot be built — ${plan.problems.slice(0, 3).join('; ')}${plan.problems.length > 3 ? ` (+${plan.problems.length - 3})` : ''}`); e.code = 'L3_GENESIS'; throw e; }
-    const e0 = gens.get(P.base) || {};
-    const g = { gen: P.gen, parent: shardName(P.base, P.gen - 1), parentIndex: Number.isInteger(e0.parentIndex) ? e0.parentIndex : -1, parentRoot: e0.parentRoot || ZERO32,
+    // the link: the base's own record for THIS shard — or, for an outcome shard its market's LAYOUT SWITCH started (§7.8)
+    // and that has no record of its own (a book that had no orders at the switch), the switch's: same parent, same head
+    const L0 = P.outcome != null && !byOutcome ? layouts.get(String(P.market)) : null, L = L0 && L0.layout === 'outcome' ? L0 : null;
+    const own = gens.get(P.base);
+    const ownHere = !!own && Number(own.gen) === P.gen && (typeof own.shard !== 'string' || own.shard === s.shard);
+    const e0 = ownHere ? own : (L && Number(L.gen) === P.gen && L.from ? L : (own || {}));
+    const parent = (ownHere && typeof own.parent === 'string' && own.parent) || (e0 === L ? L.from : null) || shardName(P.base, P.gen - 1);
+    const g = { gen: P.gen, parent, parentIndex: Number.isInteger(e0.parentIndex) ? e0.parentIndex : -1, parentRoot: e0.parentRoot || ZERO32,
       parentFinal: Number.isInteger(e0.parentFinal) ? e0.parentFinal : -1, ops: plan.ops.length, bookHash: plan.shadow.bookHash(), reason: e0.reason || null, at: Date.now() };
     g.root = genesisRootOf(s.shard, g);
     // the swap: the commitment drops the old matchers' leaves and takes the new ones (bookhash mode walks the books anyway)
     const stale = s.deferred.splice(0);                    // already in the engine's book, so already in the picture
     for (const b of plan.books) {
       const old = s.books.has(b) ? b.m.orders() : null;
-      swapBook(b, plan.shadow.books.get(`${Number(b.market)}:${Number(b.outcome)}`));
+      const key = `${Number(b.market)}:${Number(b.outcome)}`;
+      swapBook(b, plan.shadow.books.get(key));
+      // HANDED OVER: out of the shadow before it is closed. Its close() closes every book it still holds, and an
+      // in-process native book (L3_NATIVE_SEQ, native-core.js) is FREED by close() — the engine's book would be gone
+      // (review r1: every later order on the market threw 'rollbook: no such book'). matcher.js has no close().
+      plan.shadow.books.delete(key);
       if (old) { for (const o of old) s.state.commit.cancelled(o.hash); s.state.commit.seed(b.m.orders()); } else s.state.track(b);
     }
-    try { plan.shadow.close(); } catch { }                 // its books now belong to the engine; close() only forgets them
+    try { plan.shadow.close(); } catch { }                 // only the books nobody took are closed
     s.state.ops = plan.ops.length;
     const { appended } = await s.seq.sealGenesis(plan.ops, g);
     const e = gens.get(P.base);
@@ -1268,16 +1460,23 @@ export function createSequencerRig({
    * the root path. `dry`: the plan only. → [{ base, from, to, gen, parentIndex, parentRoot, parentFinal, carried, partial,
    * bytes, problems, sealed, live, genesis, error }]
    */
-  async function regenerate(market, { reason = '', by = 'admin', fills = null, dry = false, exclude = null } = {}) {
+  async function regenerate(market, { reason = '', by = 'admin', fills = null, dry = false, exclude = null, rules = null, layout = null, outcomes = null } = {}) {
     const m = Number(market); if (!Number.isInteger(m) || m < 0) throw new Error(`regenerate: market ${market}`);
+    // RULE-SET (generation.js): a re-anchor keeps the base's rule-set unless `rules` raises it — never lowers it
+    const wantRules = rules == null ? null : Number(rules);
+    if (wantRules != null && (!Number.isInteger(wantRules) || wantRules < 1 || wantRules > RULES_MAX)) throw new Error(`regenerate: rule-set ${rules} (this build knows 1..${RULES_MAX})`);
+    // LAYOUT (§7.8): a switch to one shard per outcome — which may opt the outcome shards into a later rule-set at once
+    if (layout != null && layout !== 'market' && layout !== 'outcome') throw new Error(`regenerate: layout ${layout}`);
+    if (layout === 'outcome' && !outcomeLayout(m)) return regenerateLayout(m, { reason, by, fills, dry, exclude, outcomes, rules: wantRules });
+    if (layout === 'market' && outcomeLayout(m)) throw Object.assign(new Error(`market ${m} is sequenced as one shard per outcome: a market is never merged back into one shard`), { code: 'L3_REGEN_LAYOUT', status: 409 });
     let bases = [...new Set((booksOf ? booksOf() : []).filter((b) => b && Number(b.market) === m).map((b) => baseOf(b.market, b.outcome)))];
-    if (!bases.length && !byOutcome) bases = [String(m)];
+    if (!bases.length && !outcomeLayout(m)) bases = [String(m)];
     const out = [];
     for (const base of bases) {
-      const from = shardName(base, genOf(base)), gen = genOf(base) + 1, to = shardName(base, gen);
+      const from = curShard(base), gen = genOf(base) + 1, to = shardName(base, gen, Math.max(rulesNow(base), wantRules || 1));
       const s = shards.get(from) || null;
       const plan = genesisPlan(base, { exclude }); try { plan.shadow.close(); } catch { }
-      const row = { base, from, to, gen, parentIndex: s ? s.seq.index - 1 : -1, parentRoot: s && s.seq.index > 0 ? s.seq.prevRoot : ZERO32, parentFinal: s ? s.quorum.finalIndex : -1,
+      const row = { base, from, to, gen, rules: parseShard(to).rules, parentIndex: s ? s.seq.index - 1 : -1, parentRoot: s && s.seq.index > 0 ? s.seq.prevRoot : ZERO32, parentFinal: s ? s.quorum.finalIndex : -1,
         carried: plan.ops.length, partial: plan.partial, bytes: plan.bytes, problems: plan.problems, loaded: !!s, booting: !!(s && s.booting), live: false, sealed: false, genesis: null, error: null };
       if (dry) { out.push(row); continue; }
       if (plan.problems.length) throw new Error(`${from}: the genesis cannot be built — ${plan.problems.slice(0, 3).join('; ')}`);
@@ -1315,14 +1514,99 @@ export function createSequencerRig({
     return out;
   }
 
+  /**
+   * regenerateLayout(market, { reason, by, fills, dry, exclude, outcomes }) — SWITCH a live market from one shard to ONE
+   * SHARD PER OUTCOME BOOK (docs/L3-MINERS.md §7.8). The re-anchor of §7.4 with successors on other bases: the market-wide
+   * chain `<m>(.gK)` is flushed, stopped and sealed (the seal names the first outcome shard and lists them all), and each
+   * outcome o of the market — every book the engine holds, plus `outcomes` (the market's own outcome count, so a book
+   * with no order yet starts on the new layout too) — continues on `<m>-<o>.g<N>` with N above every generation the
+   * market or any of its outcome bases has had. Each successor's genesis carries ITS outcome's resting orders and names
+   * the market-wide chain as its parent; generations.json records the layout (the commit: shardOf answers the outcome
+   * shards from here) and one record per carried base. → rows as regenerate's, one per outcome, each with `outcome`.
+   */
+  async function regenerateLayout(m, { reason = '', by = 'admin', fills = null, dry = false, exclude = null, outcomes = null, rules = null } = {}) {
+    const k = String(m);
+    const fromGen = genOf(k), from = curShard(k);
+    const held = new Set((booksOf ? booksOf() : []).filter((b) => b && Number(b.market) === m).map((b) => Number(b.outcome)));
+    const outs = [...new Set([...held, ...(Array.isArray(outcomes) ? outcomes.map(Number) : [])])]
+      .filter((o) => Number.isInteger(o) && o >= 0).sort((a, b) => a - b);
+    if (!outs.length) outs.push(0, 1);                   // a market with no book at all: the binary pair
+    const gen = Math.max(fromGen, ...outs.map((o) => genOf(`${k}-${o}`))) + 1;
+    // RULE-SET (§7.7): the outcome shards keep the highest rule-set the market-wide chain or any outcome base has had, or
+    // the one `rules` raises them to — a switch never lowers one (isLayoutParent refuses a parent above its successor)
+    const R = Math.max(rulesNow(k), ...outs.map((o) => rulesNow(`${k}-${o}`)), Number(rules) || 1);
+    const s = shards.get(from) || null;
+    if (s && s.booting && !dry) throw new Error(`${from} is booting (its log is being replayed): switch its layout once the boot has finished or failed`);
+    const head = () => ({ parentIndex: s ? s.seq.index - 1 : -1, parentRoot: s && s.seq.index > 0 ? s.seq.prevRoot : ZERO32, parentFinal: s ? s.quorum.finalIndex : -1 });
+    const rows = outs.map((o) => {
+      const base = `${k}-${o}`, to = shardName(base, gen, R);
+      const plan = genesisPlan(base, { exclude, select: (b) => Number(b.market) === m && Number(b.outcome) === o }); try { plan.shadow.close(); } catch { }
+      // `noBook`: the engine holds no book of this outcome — nothing to carry, and no /v1/l3/markets row a fleet could
+      // follow — so its shard is recorded (generations.json: its genesis links to the switch) but not booted; its first
+      // order boots it and runs that genesis then (runGenesis), as an outcome book of a market created with the layout does
+      return { base, outcome: o, layout: 'outcome', noBook: !held.has(o), from, to, gen, rules: R, ...head(), carried: plan.ops.length, partial: plan.partial, bytes: plan.bytes, problems: plan.problems, loaded: !!s, booting: !!(s && s.booting), live: false, sealed: false, genesis: null, error: null };
+    });
+    if (dry) return rows;
+    const problems = rows.flatMap((r) => r.problems.map((p) => `${r.to}: ${p}`));
+    if (problems.length) throw new Error(`${from}: the genesis cannot be built — ${problems.slice(0, 3).join('; ')}`);
+    // 1. the market-wide sequencer: everything it holds goes out (bounded), then it stops for good in this process
+    if (s) {
+      if (s.rearm) { clearTimeout(s.rearm); s.rearm = null; }
+      try { await Promise.race([s.seq.flush(), new Promise((r) => { const t = setTimeout(r, 10000); t.unref?.(); })]); } catch { }
+      try { await s.seq.stop(); } catch { }
+      if (s.hold && s.hold.timer) { clearTimeout(s.hold.timer); s.hold.timer = null; }
+      try { s.sub && (await s.sub.close()); } catch { }
+      try { s.state.close(); } catch { }
+      if (s.deferred.length) logFn(`[l3rig] ${from}: ${s.deferred.length} op(s) never reached its log; they are in the engine's books, and so in the outcome geneses`);
+      if (shards.get(from) === s) shards.delete(from);
+      s.sealedBy = rows[0].to;
+    }
+    const h = head(); for (const r of rows) Object.assign(r, h);
+    // 2. the commit: the layout record (with the seal) and one generation record per outcome base
+    const at = Date.now(), successors = rows.map((r) => r.to);
+    const seal = { t: 'seal', shard: successors[0], successors, layout: 'outcome', parent: from, gen, index: h.parentIndex, root: h.parentRoot, final: h.parentFinal, at, sequencer: acct.address, sig: '0x' };
+    seal.sig = await signDigest(acct, sealDigestOf({ parent: from, successor: successors[0], index: h.parentIndex, root: h.parentRoot }));
+    const prevL = layouts.get(k) || null, prevG = new Map(rows.map((r) => [r.base, gens.get(r.base) || null]));
+    layouts.set(k, { layout: 'outcome', gen, rules: R, from, parent: from, ...h, at, by, reason: String(reason || ''), fills, outcomes: outs, successors, seal, sealed: false });
+    for (const r of rows) {
+      const prev = prevG.get(r.base);
+      gens.set(r.base, { gen, shard: r.to, parent: from, ...h, at, by, reason: String(reason || ''), fills, layout: 'outcome', state: 'pending', genesisRoot: null, carried: null, partial: null, seal: null, sealed: null,
+        history: prev ? [...(prev.history || []), { gen: prev.gen, shard: prev.shard, at: prev.at, reason: prev.reason, genesisRoot: prev.genesisRoot }] : [] });
+    }
+    decided.delete(k);
+    if (!saveGens()) {
+      if (prevL) layouts.set(k, prevL); else layouts.delete(k);
+      for (const [b, prev] of prevG) { if (prev) gens.set(b, prev); else gens.delete(b); }
+      throw new Error(`${GEN_FILE} could not be written: the layout is unchanged (${from} boots again on its next order)`);
+    }
+    gstats.regenerated += rows.length; gstats.layouts = (gstats.layouts || 0) + 1;
+    logFn(`[l3rig] LAYOUT ${from} → ${successors.join(' + ')} (${reason || 'no reason given'}): the market-wide chain ends at batch ${h.parentIndex} (final ${h.parentFinal}); ${rows.map((r) => `${r.carried} resting order(s) to carry into ${r.to}`).join(', ')}`);
+    // 3. the fence in the log, then 4. the outcome chains — each boot runs its own genesis
+    const sealed = await appendSeal(k, layouts);
+    for (const r of rows) {
+      r.sealed = sealed;
+      if (r.noBook) { r.error = null; continue; }
+      const ns = shardFor(r.to);
+      if (ns) { try { await ns.ready; } catch { } }
+      r.live = !!(ns && ns.seq.ready && ns.live); r.genesis = (ns && ns.genesis) || null; r.error = r.live ? null : (ns && ns.replay && ns.replay.error) || 'the new generation did not boot';
+    }
+    return rows;
+  }
+
   function shardFor(shard) {
     let s = shards.get(shard);
     if (s) return s;
     if (superseded(shard)) return null;           // a sealed generation is never brought back by this rig
+    // its rule-set, from the string (generation.js): rule-set 1 is today's quorum exactly; one this build does not know
+    // is not booted at all
+    const RULES = rulesOf(shard);
+    if (!RULES) { logFn(`[l3rig] ${shard}: rule-set ${parseShard(shard)?.rules} is not one this build knows — not booted`); return null; }
+    const qThreshold = thresholdFor(RULES, { configured: threshold, n: quorumN() });
+    if (RULES.version >= 2 && !quorumN()) logFn(`[l3rig] ${shard}: rule-set 2 wants the BFT threshold of the n miners that may vote, and neither L3_MINERS_ALLOW nor L3_QUORUM_N says n — the configured threshold ${threshold} is used`);
     const rewards = rewardsFromEnv(env);
     const s0 = { closedEpoch: -1 };
     const quorum = createQuorum({
-      threshold, miners: allow.length ? allow : null, logger: logFn, rewards, finalDomain: FINAL_DOMAIN,
+      threshold: qThreshold, rules: RULES.version, miners: allow.length ? allow : null, logger: logFn, rewards, finalDomain: FINAL_DOMAIN,
       onFinal: (f) => {
         stats.finalized++;
         // an epoch's µROLLA can only be closed once every batch in it is final: epoch E covers indices
@@ -1332,7 +1616,7 @@ export function createSequencerRig({
           const e = ++s0.closedEpoch; const rec = rewards.closeEpoch(e); stats.epochsClosed++;
           logFn(`[l3rig] ${shard} epoch ${e} rewards closed: ${rec.miners} miner(s), ${rec.total} µROLLA, root ${rec.rewardsRoot.slice(0, 12)}…`);
         }
-        onFinal && onFinal({ slot: `${shard}#${f.index}`, shard, index: f.index, epoch: f.epoch, fills: f.fills, batch: f.batch, batchRoot: f.batchRoot, votes: f.votes, miners: f.miners, finalSigs: f.finalSigs || [], credit: f.credit });
+        onFinal && onFinal({ slot: `${shard}#${f.index}`, shard, index: f.index, epoch: f.epoch, fills: f.fills, batch: f.batch, batchRoot: f.batchRoot, votes: f.votes, miners: f.miners, finalSigs: f.finalSigs || [], credit: f.credit, stamps: f.stamps || null });
       },
       onFork: (f) => { stats.forks++; onFork && onFork({ shard, ...f }); },
     });
@@ -1392,7 +1676,7 @@ export function createSequencerRig({
       shard, state,
       log: { kind: 'deferred', append: async (t, v, o) => (await ready()).append(t, v, o), appendMany: async (t, vs, o) => (await ready()).appendMany(t, vs, o), offset: async (t) => (await ready()).offset(t), range: async (t) => rangeOf(await ready(), t), read: async (t, f, l, o) => (await ready()).read(t, f, l, o) },
       appendBytes: Number(env.L3_APPEND_BYTES || 6 << 20),
-      account: acct, batchMs, batchMax, epochBatches, sealMode, lingerMs, logger: logFn, newBook,
+      account: acct, batchMs, batchMax, epochBatches, sealMode, lingerMs, logger: logFn, newBook, native: NATIVE_SEQ, nativeBook: NATIVE_SEQ_BOOK,
       onSealed: (batch, _fills, at) => {
         // with the fill count: this rig recorded the batch's fills, and a vote's own `fills` field is not signed —
         // the count is what a vote's finality signature is held to before it can reach attest (quorum.js judgeFinal)
@@ -1467,7 +1751,7 @@ export function createSequencerRig({
       try {
         let impl;
         try { impl = await ready(); } catch (e) { down = true; throw e; }
-        release = await bootSlot();                       // at most L3_BOOT_CONCURRENCY logs are replayed at once
+        release = await bootSlot(s, impl);                // at most L3_BOOT_CONCURRENCY logs are replayed at once, the best-ranked first
         if (stopping || shards.get(shard) !== s) { down = true; throw new Error('the rig is stopping'); }
         // SHARD GENERATIONS (docs/L3-MINERS.md §7.4). A base that has moved on (generations.json, or the broker's topics
         // read when the log opened) is not booted here: what was deferred goes to the generation that is live.
@@ -1691,8 +1975,9 @@ export function createSequencerRig({
     armRetirement,
     /// make the shard for this book exist and be resumed. The engine awaits this once per market, before its
     /// first order is matched, so no fill is ever matched into a shard that cannot tell it which batch it is in.
-    async prepare(book) {
+    async prepare(book, opts = null) {
       if (stopping) return null;
+      const urgent = !!(opts && opts.order);              // an order is waiting on this shard: its boot goes first (THE BOOT ORDER)
       // the log's first opening reads the broker's topics for shard generations (discover): a name is resolved after it
       try { await ready(); } catch { }
       // twice at most: a boot that meets a seal hands the market to the generation that is live, and the order waits for that
@@ -1700,6 +1985,7 @@ export function createSequencerRig({
         const name = shardOf(book.market, book.outcome);
         const s = shardFor(name); if (!s) return null;
         s.state.track(book);
+        if (urgent && !(s.seq.ready && s.live) && !s.urgentAt) { s.urgentAt = Date.now(); scheduleGrant(); }
         if (!(s.seq.ready && s.live) && !s.booting && s.failedAt && Date.now() - s.failedAt >= (s.retryIn || retryMs)) s.ready = s.boot();   // the log may be back
         // An order waits for a boot that is about to finish — a new market's is one range() of an empty log — and NOT
         // for one that is replaying a long log or queued behind others: this is an HTTP request held open, and under
@@ -1727,6 +2013,7 @@ export function createSequencerRig({
       // the log not resumed yet: the op is already in the engine's book, so it is kept and sequenced — in order —
       // the moment the shard is up (reconcile); its fills settle as today (null slot). An op dropped here used to
       // leave the engine's book and the miners' apart for good.
+      s.lastOpAt = op.at;
       if (!s.seq.ready || !s.live || s.deferred.length) { s.deferred.push({ op, fills }); return null; }
       s.state.ops++;
       stats.records++;
@@ -1738,6 +2025,7 @@ export function createSequencerRig({
       if (!s) { stats.skipped++; return null; }
       s.state.cancelled(book, rec, cancelled);
       const op = { t: 'cancel', hash: rec.hash, market: book.market, outcome: book.outcome, user: lower(rec.o.user), by, at: Date.now() };
+      s.lastOpAt = op.at;
       if (!s.seq.ready || !s.live || s.deferred.length) { s.deferred.push({ op, fills: [] }); return null; }
       s.state.ops++;
       stats.records++;
@@ -1768,6 +2056,10 @@ export function createSequencerRig({
     /// elsewhere (the engine's journal), and who of the miners follows generations
     shardOf, baseOf, regenerate,
     generationOf(shard) { const p = parseShard(shard); return p ? gens.get(p.base) || null : null; },
+    /// PER-MARKET LAYOUT (docs/L3-MINERS.md §7.8): 'outcome' when the market is sequenced as one shard per outcome book,
+    /// 'market' otherwise; the switch record (null for the global switch or a market-wide market)
+    layoutOf: (market) => (outcomeLayout(market) ? 'outcome' : 'market'),
+    layoutRecord: (market) => layouts.get(String(Number(market))) || null,
     /// how the miners took a new generation's genesis (batch 0) so far: 'final' (the threshold agreed), 'refused' (so
     /// many dissented that the threshold can no longer be reached, or the quorum halted on it — `dissent` carries each
     /// miner's own why and cause), 'waiting' (not decided yet; `agree`/`dissent` are what has arrived), or 'unknown'
@@ -1780,18 +2072,21 @@ export function createSequencerRig({
       const seen = new Map();
       for (const d of [...q.forks(), ...q.dissents()]) if (Number(d.index) === 0 && d.miner && !seen.has(lower(d.miner))) seen.set(lower(d.miner), { miner: lower(d.miner), why: d.minerWhy || d.why || null, cause: d.cause || null, build: d.build || null });
       const dissent = at.dissent.map((m) => seen.get(lower(m)) || { miner: lower(m), why: null, cause: null, build: null });
-      const out = { agree: at.agree.length, dissent, need: threshold };
+      const need = Number(q.threshold) || threshold;   // the shard's own (rule-set 2: the BFT size)
+      const out = { agree: at.agree.length, dissent, need, rules: q.rules || 1 };
       if (Number(q.finalIndex) >= 0) return { state: 'final', ...out, why: null };
       const left = allow.length ? allow.length - dissent.length : Infinity;
-      if (q.halted || left < threshold) return { state: 'refused', ...out, why: dissent.length ? `${dissent.length} miner(s) refused the genesis: ${[...new Set(dissent.map((d) => d.why || d.cause || 'roots differ'))].slice(0, 3).join('; ')}` : 'the quorum halted on the genesis' };
+      if (q.halted || left < need) return { state: 'refused', ...out, why: dissent.length ? `${dissent.length} miner(s) refused the genesis: ${[...new Set(dissent.map((d) => d.why || d.cause || 'roots differ'))].slice(0, 3).join('; ')}` : 'the quorum halted on the genesis' };
       return { state: 'waiting', ...out, why: null };
     },
     noteGeneration: (shard, how = 'journal') => noteGeneration(shard, how),
     capsReport() {
-      const miners = [...caps.entries()].map(([miner, c]) => ({ miner, gen: c.gen, at: c.at, build: c.build, shard: c.shard }));
+      const miners = [...caps.entries()].map(([miner, c]) => ({ miner, gen: c.gen, rules2: !!c.rules2, at: c.at, build: c.build, shard: c.shard }));
       const roster = allow.length ? allow.map(lower) : miners.map((x) => x.miner);
       const aware = roster.filter((a) => caps.get(a) && caps.get(a).gen);
-      return { threshold, aware: aware.length, awareMiners: aware, unknown: roster.filter((a) => !caps.has(a)), miners };
+      const rules2 = roster.filter((a) => caps.get(a) && caps.get(a).rules2);
+      const layoutAware = roster.filter((a) => caps.get(a) && caps.get(a).layout);
+      return { threshold, aware: aware.length, awareMiners: aware, rules2: rules2.length, rules2Miners: rules2, rules2Threshold: thresholdFor(rulesOf('0.g2.r2'), { configured: threshold, n: quorumN() }), layout: layoutAware.length, layoutMiners: layoutAware, unknown: roster.filter((a) => !caps.has(a)), miners };
     },
     status() {
       const out = { log: logImpl ? logImpl.kind : logDown.at ? 'unavailable' : 'starting', logError: logDown.error, logAttempts: logDown.attempts, dir: logImpl?.dir || null, threshold, ...stats, shards: {} };
@@ -1804,20 +2099,25 @@ export function createSequencerRig({
       // shards whose log holds two chains (they are sequenced and will not finalize with the miners as deployed),
       // shards whose replay was not exact (their matchers were kept), shards that are down
       out.branchedShards = branched; out.inexactShards = inexact; out.downShards = down;
-      out.boots = { concurrency: BOOT_CONCURRENCY, running: bootQ.running, queued: bootQ.waiting.length, peak: bootQ.peak, queuedPeak: bootQ.queuedPeak, prepareWaitMs: PREPARE_WAIT_MS, retryMaxMs: BOOT_RETRY_MAX, rearm: BOOT_REARM };
+      out.boots = { concurrency: BOOT_CONCURRENCY, urgentExtra: URGENT_EXTRA, running: bootQ.running, queued: bootQ.waiting.length, peak: bootQ.peak, queuedPeak: bootQ.queuedPeak, urgentGranted: bootQ.urgent, sizeProbes: bootQ.probes, order: bootQ.order.slice(-20), hints: hints.size, hintsAt, prepareWaitMs: PREPARE_WAIT_MS, retryMaxMs: BOOT_RETRY_MAX, rearm: BOOT_REARM };
       out.retirement = { enabled: RETIRE && typeof retirableOf === 'function', everyMs: RETIRE_MS, perRun: RETIRE_PER_RUN, ...rstats };
       out.checkpoints = { dir: cpDir, ...cpStats };
       // the bases on a later generation (the seal record's signature left out: it is in the parent's log)
-      out.generations = { file: GEN_FILE, ...gstats, shards: Object.fromEntries([...gens].map(([b, e]) => [b, { ...e, seal: e.seal ? { index: e.seal.index, root: e.seal.root, at: e.seal.at } : null }])) };
-      out.caps = (() => { const aware = [...caps.values()].filter((c) => c.gen).length; return { aware, seen: caps.size }; })();
+      out.generations = { file: GEN_FILE, ...gstats, shards: Object.fromEntries([...gens].map(([b, e]) => [b, { ...e, seal: e.seal ? { index: e.seal.index, root: e.seal.root, at: e.seal.at } : null }])),
+        layouts: Object.fromEntries([...layouts].map(([m, e]) => [m, { ...e, seal: e.seal ? { index: e.seal.index, root: e.seal.root, at: e.seal.at } : null }])) };
+      out.caps = (() => { const vs = [...caps.values()]; return { aware: vs.filter((c) => c.gen).length, layout: vs.filter((c) => c.layout).length, seen: caps.size }; })();
       return out;
     },
     async stop() {
       stopping = true;
       if (rtimer) { clearInterval(rtimer); rtimer = null; }
       for (const s of shards.values()) { if (s.rearm) { clearTimeout(s.rearm); s.rearm = null; } if (s.hold && s.hold.timer) { clearTimeout(s.hold.timer); s.hold.timer = null; } }
+      // the next boot's order (THE BOOT ORDER), from what this run saw — before the shards are let go
+      if (htimer) clearInterval(htimer);
+      if (shards.size) saveHints();
+      if (grantArmed) { clearImmediate(grantArmed); grantArmed = null; }
       // boots still waiting for a slot are let through: each sees `stopping` and ends
-      for (const w of bootQ.waiting.splice(0)) { bootQ.running++; let done = false; w(() => { if (done) return; done = true; bootQ.running--; }); }
+      for (const w of bootQ.waiting.splice(0)) { bootQ.running++; let done = false; w.resolve(() => { if (done) return; done = true; bootQ.running--; }); }
       for (const s of shards.values()) { try { await s.seq.stop(); } catch {} try { s.sub && (await s.sub.close()); } catch {} try { s.state.close(); } catch {} }
       shards.clear();
       if (logImpl) { try { await logImpl.close(); } catch {} }

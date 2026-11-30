@@ -242,3 +242,38 @@ test('no roster, no shards and nonsense are answered rather than thrown', () => 
     assert.ok(Number.isFinite(r.replicas) && r.replicas >= 1, JSON.stringify(o));
   }
 });
+
+test('per-market layout (docs/L3-MINERS.md §7.8): a market on one shard per outcome is divided per OUTCOME — each outcome shard placed on its own R miners, so one market\'s verification spreads over the roster', () => {
+  const miners = Array.from({ length: 9 }, (_, i) => '0x' + String(i + 1).repeat(40).slice(0, 40));
+  const a = assign({ shards: ['19102-0.g2', '19102-1.g2', '20105'], miners, replicas: 3 });
+  const c0 = a.byShard.get('19102-0.g2'), c1 = a.byShard.get('19102-1.g2');
+  assert.equal(c0.length, 3); assert.equal(c1.length, 3);
+  assert.deepEqual(c0.filter((m) => c1.includes(m)), [], 'with these names the two outcome shards share no miner: each miner verifies half the market or none of it');
+  // the market-wide layout puts the whole market on ONE set of R miners
+  assert.equal(assign({ shards: ['19102', '20105'], miners, replicas: 3 }).byShard.get('19102').length, 3);
+});
+
+// Why a layout switch on a DIVIDED roster needs every rostered miner to follow it (engine/l3/book.js regenerate, the
+// assignment gate; docs/L3-MINERS.md §7.8). Every miner places the shards from the list it builds itself. After market
+// 19100 is switched, a layout-aware build lists 19100-0.g2 and 19100-1.g2 where a layout-blind build still lists 19100:
+// one shard more, so the capacity cap and the greedy loads differ from the inserted names on, and the two groups place
+// OTHER markets' shards differently. The keep rule lets a current miner drop a shard its own view gives to R others —
+// old builds that, in their view, do not have it. Simulated over the fleet's polls (shardsFor with `running`).
+test('a layout switch seen by a mixed roster (two builds still layout-blind) can leave an outcome shard, or an UNRELATED market\'s shard, below the threshold; a roster that all follows it cannot', async () => {
+  const { keccak256 } = await import('./merkle.js');
+  const addr = (seed, i) => '0x' + Buffer.from(keccak256(new TextEncoder().encode(`m${seed}-${i}`))).toString('hex').slice(0, 40);
+  const others = Array.from({ length: 18 }, (_, i) => String(19101 + i));
+  const before = ['19100', ...others], after = ['19100-0.g2', '19100-1.g2', ...others];
+  function below({ seed, blind = 2, R = 3, T = 2 }) {
+    const roster = Array.from({ length: 8 }, (_, i) => addr(seed, i));
+    const old = (a) => roster.indexOf(a) < blind;
+    let running = new Map(roster.map((a) => [a, shardsFor(a, { shards: before, miners: roster, replicas: R }).mine]));
+    for (let k = 0; k < 4; k++) running = new Map(roster.map((a) => [a, shardsFor(a, { shards: old(a) ? before : after, miners: roster, replicas: R, running: running.get(a) }).mine]));
+    // an old build never runs an outcome shard (it does not follow the row) — it runs the sealed market-wide name instead
+    const runs = (a, s) => running.get(a).includes(s) && !(old(a) && s.startsWith('19100-'));
+    return after.filter((s) => roster.filter((a) => runs(a, s)).length < T);
+  }
+  assert.deepEqual(below({ seed: 1 }), ['19100-1.g2'], 'seed 1: an outcome shard placed on old builds');
+  assert.deepEqual(below({ seed: 176 }), ['19118'], 'seed 176: another market\'s shard, which no switch named');
+  for (const seed of [1, 176]) assert.deepEqual(below({ seed, blind: 0 }), [], `seed ${seed}: every miner on the same list`);
+});

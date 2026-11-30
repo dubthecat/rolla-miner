@@ -32,6 +32,8 @@
 //   L3_SEQUENCERS     comma-separated addresses allowed to seal batches. Empty: any signature is accepted.
 //   L3_THRESHOLD      how many agreeing miners this miner considers final (its own view; default 2)
 //   L3_VERIFY_WORKERS signature-verification threads (default min(4, cpus−1); 0 = in this thread)
+//   L3_NATIVE_REPLAY=1  replay in the in-process native core (native/book/rollbook.node: the C++ book and the batch roots,
+//                     byte-identical to the JS path, falling back to it when the addon is absent — L3-NATIVE-BOOK.md §12)
 //   L3_NATIVE=1       replay in native/book/bookd instead of the JS matcher (tick-grid markets only)
 //   L3_COMMIT         bookhash (default) | tree — the epoch book commitment (miner/commit-state.js). MUST match the
 //                     sequencer's: the two are different words for the same book, so a mismatch is a dissent on

@@ -26,6 +26,9 @@
 //               kind 2 REMOVE hash[32]                                                      request, applied in
 //               kind 3 SET    hash[32] remaining[32]                                        order; n may be 0
 //    11 CPROOF  hash[32]                         the inclusion proof of one resting order against the root
+//    12 ADD_REM u64 id, u64 user, u8 buy, u8 _r, u32 flags, i64 tick, u64 size_lo, u64 size_hi, u64 rem_lo, u64 rem_hi
+//               ADD with an explicit remaining: a partly filled order a shard generation's genesis carries over
+//               (docs/L3-MINERS.md §7.4; Book::add's has_rem form). Journalled like ADD; its reply is ADD's.
 //   reply    := u8 op, u8 status (0 ok, 1 bad request), u64 seq, body
 //     1 ADD     u64 rem_lo, u64 rem_hi, u32 nfills, u8 rested, u8 reason,
 //               nfills × (u64 seq, u64 maker_id, u64 taker_id, u64 maker_user, u64 taker_user, i64 tick,
@@ -67,7 +70,7 @@
 using namespace rollbook;
 using u8 = uint8_t;
 
-enum Op : u8 { OP_ADD = 1, OP_CANCEL = 2, OP_DEPTH = 3, OP_BEST = 4, OP_ORDERS = 5, OP_PREVIEW = 6, OP_GET = 7, OP_STAT = 8, OP_SYNC = 9, OP_COMMIT = 10, OP_CPROOF = 11 };
+enum Op : u8 { OP_ADD = 1, OP_CANCEL = 2, OP_DEPTH = 3, OP_BEST = 4, OP_ORDERS = 5, OP_PREVIEW = 6, OP_GET = 7, OP_STAT = 8, OP_SYNC = 9, OP_COMMIT = 10, OP_CPROOF = 11, OP_ADD_REM = 12 };
 enum CommitKind : u8 { CK_INSERT = 1, CK_REMOVE = 2, CK_SET = 3 };
 
 // ---------------------------------------------------------------- little-endian framing
@@ -158,10 +161,11 @@ static u64 replay(const std::string& path, Book& book, i64 tick_size, i64 tick_l
     if (i + 4 + len > all.size()) { fprintf(stderr, "bookd: journal tail truncated at %zu, ignoring %zu bytes\n", i, all.size() - i); break; }
     Rd r{all.data() + i + 4, len};
     u8 op = r.g8();
-    if (op == OP_ADD) {
+    if (op == OP_ADD || op == OP_ADD_REM) {
       u64 id = r.g64(), user = r.g64(); u8 buy = r.g8(); r.g8(); u32 flags = r.g32(); i64 tick = r.gi64();
-      u64 lo = r.g64(), hi = r.g64();
-      if (r.ok) { book.add(id, user, buy != 0, tick, ((u128)hi << 64) | lo, flags); ++n; }
+      u64 lo = r.g64(), hi = r.g64(), rlo = 0, rhi = 0;
+      if (op == OP_ADD_REM) { rlo = r.g64(); rhi = r.g64(); }
+      if (r.ok) { book.add(id, user, buy != 0, tick, ((u128)hi << 64) | lo, flags, op == OP_ADD_REM, ((u128)rhi << 64) | rlo); ++n; }
     } else if (op == OP_CANCEL) {
       u64 id = r.g64(); if (r.ok) { book.cancel(id); ++n; }
     }
@@ -194,11 +198,12 @@ struct Server {
     u8 op = r.g8();
     w.p8(op); w.p8(0); size_t seq_at = out.size(); w.p64(0);   // seq patched after the request is applied
     switch (op) {
-      case OP_ADD: {
+      case OP_ADD: case OP_ADD_REM: {
         u64 id = r.g64(), user = r.g64(); u8 buy = r.g8(); r.g8(); u32 flags = r.g32(); i64 tick = r.gi64();
-        u64 lo = r.g64(), hi = r.g64();
+        u64 lo = r.g64(), hi = r.g64(), rlo = 0, rhi = 0;
+        if (op == OP_ADD_REM) { rlo = r.g64(); rhi = r.g64(); }
         if (!r.ok) { out[at + 4 + 1] = 1; break; }
-        auto res = book.add(id, user, buy != 0, tick, ((u128)hi << 64) | lo, flags);
+        auto res = book.add(id, user, buy != 0, tick, ((u128)hi << 64) | lo, flags, op == OP_ADD_REM, ((u128)rhi << 64) | rlo);
         w.p128(res.remaining); w.p32(res.nfills); w.p8(res.rested ? 1 : 0); w.p8((u8)res.reason);
         const Fill* f = book.fills();
         for (size_t k = 0; k < book.fill_count(); ++k) {
@@ -332,7 +337,7 @@ static void serve(Server& srv, int rfd, int wfd, bool quiet) {
       i += 4 + len;
     }
     if (frames.empty()) { if (i == 0 && in.size() > (1u << 21)) break; continue; }
-    for (auto& fr : frames) { u8 op = in[fr.first]; if (op == OP_ADD || op == OP_CANCEL) srv.jrn.append(in.data() + fr.first, fr.second); }
+    for (auto& fr : frames) { u8 op = in[fr.first]; if (op == OP_ADD || op == OP_ADD_REM || op == OP_CANCEL) srv.jrn.append(in.data() + fr.first, fr.second); }
     if (!srv.jrn.commit()) { fprintf(stderr, "bookd: journal commit failed, refusing to ack\n"); exit(4); }
     out.clear();
     for (auto& fr : frames) srv.handle(in.data() + fr.first, fr.second, out);

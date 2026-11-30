@@ -52,9 +52,11 @@ function putAmount(dv, off, v) {
 const hash32 = (u8, off, h) => typeof h === 'string' && h.length === 66 && K.has0x(h) && K.hexInto(u8, off, h, 2, 32);
 const addr20 = (u8, off, a) => typeof a === 'string' && a.length === 42 && K.has0x(a) && K.hexInto(u8, off + 12, a, 2, 20);
 
-/// one order-leaf preimage at u8[at, at + 289) and its signature bytes at u8[sg, sg + 65).
+/// one order-leaf preimage at u8[at, at + 289) and its signature bytes at u8[sg, sg + 65). Exported (with writeFill and
+/// writeResting) for native-core.js, which writes the SAME preimages into a buffer the native addon hashes: one writer,
+/// so the two fast paths cannot accept different shapes or produce different bytes.
 /// → 1: hash the signature into the last word · 0: the last word is final (no signature) · -1: not for this path
-function writeOrder(u8, dv, at, sg, op) {
+export function writeOrder(u8, dv, at, sg, op) {
   if (op === null || typeof op !== 'object') return -1;
   const add = op.t !== 'cancel', o = op.order || {};
   u8.fill(0, at, at + ORDER_LEAF);                          // trap 2 of keccak-wasm.js: every byte of THIS leaf is written here
@@ -73,7 +75,7 @@ function writeOrder(u8, dv, at, sg, op) {
   if (typeof sig !== 'string' || sig.length !== 132 || !K.has0x(sig) || !K.hexInto(u8, sg, sig, 2, 65)) return -1;
   return 1;
 }
-function writeFill(u8, dv, at, f) {
+export function writeFill(u8, dv, at, f) {
   if (f === null || typeof f !== 'object') return false;
   u8.fill(0, at, at + FILL_LEAF);
   if (!putAmount(dv, at + 1, f.seq)) return false;
@@ -84,7 +86,7 @@ function writeFill(u8, dv, at, f) {
   return true;
 }
 /// a resting order's leaf: abi.encode(bytes32 hash, address user, bool buy, uint256 price, uint256 remaining, uint256 seq)
-function writeResting(u8, dv, at, o) {
+export function writeResting(u8, dv, at, o) {
   if (o === null || typeof o !== 'object') return false;
   u8.fill(0, at, at + RESTING_LEAF);
   if (!hash32(u8, at + 1, o.hash) || !addr20(u8, at + 33, o.user)) return false;

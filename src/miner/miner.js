@@ -49,12 +49,19 @@ import * as checkpoint from './checkpoint.js';
 import { rewardsFromEnv } from './rewards.js';
 import { ordersTopic, votesTopic } from './log.js';
 import { createCommitState } from './commit-state.js';
-import { parseShard, genesisRootOf, sealDigestOf, isSealOf, GEN_CAP } from './generation.js';
+import { parseShard, genesisRootOf, sealDigestOf, isSealOf, GEN_CAP, RULES_CAP, LAYOUT_CAP, rulesOf, thresholdFor, isParentOf, isLayoutParent, isLayoutSuccessor } from './generation.js';
+import { coreBookFactory, coreRoots, coreStats } from './native-core.js';
 
 const lower = (a) => String(a || '').toLowerCase();
+const RULESET_1 = Object.freeze({ version: 1, finalAt: 'vote', capsSigned: false, threshold: 'configured' });
 const HEX32 = /^0x[0-9a-fA-F]{64}$/;
 const hex32 = (x) => (typeof x === 'string' && HEX32.test(x) ? x : ZERO32);
 const safeInt = (x) => Number.isSafeInteger(Number(x)) && Number(x) >= 0 && x !== null && x !== '' && typeof x !== 'boolean';
+/// this host's wall clock in integer MICROSECONDS since the epoch: the clock T6 and T7 are stamped on. Date.now() is a
+/// millisecond, and a miner's dwell at low load is a few of them; performance.now() is monotonic and sub-microsecond,
+/// anchored to the wall clock once at process start (timeOrigin). A cross-host reader corrects it with the host's
+/// measured clock offset (engine/l3/scorecard/clock.js) before subtracting another host's stamp.
+const wallUs = () => Math.round((performance.timeOrigin + performance.now()) * 1000);
 
 /**
  * buildId(env) — which build this is, for the vote and the status: `L3_BUILD` when the image sets it (the image's
@@ -127,8 +134,11 @@ export function eachLine(file, onLine, chunkBytes = 1 << 20) {
   } finally { try { fs.closeSync(fd); } catch { } }
 }
 
-export function createShardState({ newBook = null, logger = null, commit = null, env = process.env } = {}) {
-  const make = newBook || (() => createBook());
+export function createShardState({ newBook = null, logger = null, commit = null, env = process.env, native = false } = {}) {
+  // `native`: the in-process C++ book (native-core.js) for every book of this shard — L3_NATIVE_SEQ / L3_NATIVE_REPLAY
+  // decide it in the callers, never here (one process can hold a sequencer's state and a miner's). Without the addon it
+  // is matcher.js, after one log line.
+  const make = newBook || (native && coreBookFactory({ env, logger, what: 'the shard state' })) || (() => createBook());
   const books = new Map();     // `${market}:${outcome}` → book
   let seq = 0, applied = 0, fills = 0, cancels = 0, rejects = 0;
   const resting = () => { const out = []; for (const b of books.values()) for (const o of b.orders()) out.push(o); return out; };
@@ -180,7 +190,8 @@ export function createShardState({ newBook = null, logger = null, commit = null,
     flush: () => cs.flush(),
     get seq() { return seq; },
     get size() { let n = 0; for (const b of books.values()) n += b.size; return n; },
-    stat: () => ({ seq, applied, fills, cancels, rejects, books: books.size, resting: (() => { let n = 0; for (const b of books.values()) n += b.size; return n; })(), commit: cs.stats() }),
+    stat: () => ({ seq, applied, fills, cancels, rejects, books: books.size, resting: (() => { let n = 0; for (const b of books.values()) n += b.size; return n; })(), commit: cs.stats(),
+                   ...(native ? { native: { core: [...books.values()].filter((b) => b.native === 'core' && !b.migrated).length, migrated: [...books.values()].filter((b) => b.migrated).length } } : {}) }),
     close() { for (const b of books.values()) { try { b.close?.(); } catch (e) { logger && logger(`[l3miner] book close failed: ${e.message}`); } } books.clear(); cs.close(); },
   };
 }
@@ -232,6 +243,13 @@ export function createMiner({
   if (!account?.address) throw new Error('a miner needs an account');
   const address = lower(account.address);
   const BUILD = build === undefined ? buildId(env) : build;
+  // HOP STAMPS (docs/L3-SCORECARD.md, the multi-host section): every vote this miner publishes carries `t6`, the
+  // moment its handler was handed the batch, `tq`, the moment the signed vote joined the append pipeline (the end of
+  // this miner's work on the batch — what follows is waiting behind the previous vote's produce round trip), and `t7`,
+  // the moment the vote was handed to the log client — all in integer microseconds of this host's wall clock (wallUs). UNSIGNED, like `build` and `caps`: outside voteDigestOf,
+  // the vote signature and the L3Final, never written to the signing record or the journal (a resent vote is stamped
+  // afresh at its send, or not at all), so an engine that predates them ignores them. L3_VOTE_STAMPS=0 turns them off.
+  const STAMPS = String(env.L3_VOTE_STAMPS ?? '1') !== '0';
   const dom = domain || BOOK_DOMAIN(Number(env.CHAIN_ID || 46630), env.PREDICT_BOOK || '0x' + '00'.repeat(20));
   // An EMPTY allowlist means "any signer", not "nobody": run.mjs always passes an array (`L3_SEQUENCERS.split(',')`)
   // and says so in its own warning, but `[]` is truthy, so an unset L3_SEQUENCERS built a Set that matches no
@@ -245,8 +263,28 @@ export function createMiner({
   // SHARD GENERATIONS (generation.js, docs/L3-MINERS.md §7.4). A generation-1 shard (today's string) runs none of the
   // genesis rules below; a `<base>.g<N>` shard begins at a GENESIS batch that carries the sealed parent's resting orders.
   const SHARD = parseShard(shard), GEN = SHARD ? SHARD.gen : 1, PARENT = GEN > 1 ? `${SHARD.base}${GEN > 2 ? `.g${GEN - 1}` : ''}` : null;
+  // THE RULE-SET (generation.js RULESETS, docs/L3-MINERS.md §7.7), from the shard string alone. Rule-set 1 — every shard
+  // that exists — runs exactly as before. Rule-set 2 (a `.r2` re-anchor): L3Final signed once the batch is FINAL, the
+  // vote's caps inside its signed digest, the BFT threshold. A rule-set this build does not know is not run at all.
+  const RULES = SHARD ? rulesOf(shard) : RULESET_1;
+  if (!RULES) throw new Error(`shard ${shard}: rule-set ${SHARD && SHARD.rules} is not one this build knows — run a build that does`);
+  const FINAL_AT_FINALITY = RULES.finalAt === 'final';
+  const allowMiners = (env.L3_MINERS_ALLOW || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
+  const THRESHOLD = thresholdFor(RULES, { configured: threshold, n: allowMiners.length || Number(env.L3_QUORUM_N) || 0 });
   let sealed = null;                                   // { successor, index, root, offset, at }: this chain is closed (a seal record)
-  let make = newBook || (() => createBook());          // replaced by the native factory in start() when asked
+  // L3_NATIVE_REPLAY=1 (native-core.js): replay in the in-process C++ book and compute the three roots natively — the
+  // same fills, the same roots, so the same votes as a JS miner; without the addon, one log line and matcher.js. It
+  // wins over L3_NATIVE (bookd, a process per book) when both are set. A Byzantine test hook (`tamper`) keeps the JS
+  // roots so the fills it rewrites are the ones hashed.
+  const NATIVE_REPLAY = env.L3_NATIVE_REPLAY === '1';
+  // L3_NATIVE_BOOK=0: the native roots with matcher.js's book (from JavaScript the C++ book is not faster per op)
+  let make = newBook || (NATIVE_REPLAY && env.L3_NATIVE_BOOK !== '0' && coreBookFactory({ env, logger: logFn, what: 'L3_NATIVE_REPLAY' })) || (() => createBook());   // bookd replaces it in start() when asked
+  const NR = NATIVE_REPLAY ? coreRoots({ env, logger: logFn, what: 'L3_NATIVE_REPLAY' }) : null;
+  const rootsOf = {
+    orders: NR ? NR.orders : ordersRootOf,
+    fills: NR && !tamper ? NR.fills : fillsRootOf,
+    batch: NR ? NR.batch : batchRootOf,
+  };
   const newState = () => createShardState({ newBook: make, logger: logFn, commit, env });
   let state = newState();
   const v = verifier || createVerifier({ domain: dom, workers: workers == null ? (env.L3_VERIFY_WORKERS != null ? Number(env.L3_VERIFY_WORKERS) : null) : workers, logger: logFn });
@@ -257,7 +295,13 @@ export function createMiner({
   // quorum does — so its window is small (L3_QUORUM_PENDING, 1024 here against the engine's 4096): a fleet member
   // holds one of these per shard on a 1 GB machine, and on 2026-11-29 the ones on halted shards held 7,000 to 54,000
   // slots each and took the process down with them (exit 134, four times in three days).
-  const quorum = watchVotes ? createQuorum({ threshold, rewards, logger: logFn, pending: Math.max(64, Number(env.L3_QUORUM_PENDING || 1024)) }) : null;
+  // Rule-set 2: this view is also what DECIDES when this miner signs L3Final (onOwnFinal) — so it takes the allowlist
+  // when one is configured (L3_MINERS_ALLOW) and the BFT threshold; it only ever signs a batch this miner itself agreed
+  // with, so a view fooled into "final" can make it sign nothing it would not have signed at vote time under rule-set 1.
+  const quorum = watchVotes ? createQuorum(FINAL_AT_FINALITY
+    ? { threshold: THRESHOLD, rules: RULES.version, miners: allowMiners.length ? allowMiners : null, rewards, logger: logFn, pending: Math.max(64, Number(env.L3_QUORUM_PENDING || 1024)), onFinal: (f) => onOwnFinal(f) }
+    : { threshold, rewards, logger: logFn, pending: Math.max(64, Number(env.L3_QUORUM_PENDING || 1024)) }) : null;
+  if (FINAL_AT_FINALITY && !watchVotes && finalDomain) logFn(`[l3miner] ${shard}: rule-set 2 signs L3Final only once a batch is final in this miner's view of the votes — with watchVotes off it signs none`);
   // what this miner has signed, per index (signed.js): consulted before every signature, written before every send
   const signed = createSigned({ dir, shard, address, keep: Number(env.L3_SIGNED_KEEP || 128), fsync: env.L3_SIGNED_FSYNC === '1', logger: logFn });
 
@@ -435,7 +479,10 @@ export function createMiner({
   /// or voted on, so a stale sequencer appending after the seal can never reach a threshold here. Not a stall.
   function judgeSeal(off, v) {
     const next = parseShard(v.shard);
-    if (!SHARD || !next || next.base !== SHARD.base || next.gen <= GEN) { ignore(off, `a seal naming ${JSON.stringify(v.shard)}, which is not a later generation of ${shard}`); return; }
+    // a later generation of this base — or, on a market-wide chain whose market switched to one shard per outcome
+    // (docs/L3-MINERS.md §7.8), one of that market's outcome shards at a later generation
+    const later = !!SHARD && !!next && ((next.base === SHARD.base && next.gen > GEN) || isLayoutSuccessor(shard, v.shard));
+    if (!later) { ignore(off, `a seal naming ${JSON.stringify(v.shard)}, which is not a later generation of ${shard}`); return; }
     let who = null;
     try { who = recoverDigestSigner(sealDigestOf({ parent: shard, successor: v.shard, index: v.index, root: v.root }), v.sig); } catch { who = null; }
     if (!who || (allowSeq && !allowSeq.has(who))) { ignore(off, `a seal not signed by a known sequencer (${who || 'no signature that recovers'})`); return; }
@@ -450,7 +497,12 @@ export function createMiner({
     const g = batch.genesis;
     if (!g || typeof g !== 'object') return 'genesis: batch 0 of a later generation carries no genesis descriptor';
     if (Number(g.gen) !== GEN) return `genesis: it says generation ${JSON.stringify(g.gen)}, the shard is generation ${GEN}`;
-    if (String(g.parent) !== PARENT) return `genesis: it names parent ${JSON.stringify(g.parent)}, the shard continues ${PARENT}`;
+    // the parent the shard string implies (rule-set 1: exactly it; rule-set 2: the generation before at a rule-set no
+    // higher) — or, for an outcome shard, an earlier generation of its MARKET's chain: the market was switched to one
+    // shard per outcome (docs/L3-MINERS.md §7.8), possibly opting into rule-set 2 at the same time. Either way it is
+    // inside the link below.
+    const ownParent = RULES.version === 1 ? String(g.parent) === PARENT : isParentOf(String(g.parent), String(shard));
+    if (!ownParent && !isLayoutParent(shard, g.parent)) return `genesis: it names parent ${JSON.stringify(g.parent)}, the shard continues ${RULES.version === 1 ? PARENT : `the generation before it (${PARENT} or a lower rule-set of it)`}`;
     if (Number(g.ops) !== ops.length) return `genesis: it counts ${JSON.stringify(g.ops)} op(s) and carries ${ops.length}`;
     const i = ops.findIndex((op) => op.t !== 'add'); if (i >= 0) return `genesis: op ${i} is ${JSON.stringify(ops[i].t)} — a genesis holds adds only`;
     if (Number(batch.seqFrom) !== 1 || Number(batch.seqTo) !== ops.length) return `genesis: it is numbered ${batch.seqFrom}..${batch.seqTo}, not 1..${ops.length}`;
@@ -460,6 +512,7 @@ export function createMiner({
   async function handleBatch({ offset: off, value: batch }) {
     if (stopping) return;
     if (sealed) return;                                                      // a closed chain: nothing after its seal counts
+    const t6 = STAMPS ? wallUs() : 0;                                        // T6: the handler was handed the batch (a stamp, unsigned)
     if (!batch || typeof batch !== 'object') { if (!stalled) ignore(off, 'it is not a batch at all'); return; }
     if (isSealOf(batch, shard)) { judgeSeal(off, batch); return; }
     if (String(batch.shard) !== String(shard)) return;                       // not ours (a shared topic)
@@ -494,7 +547,7 @@ export function createMiner({
       // `rem` (what is left of a partly filled order) is a claim only a genesis batch may make
       if (!refused && !genesisAt) { const i = ops.findIndex((op) => op && op.rem != null); if (i >= 0) refused = `op ${i} carries rem outside a genesis batch`; }
       if (!refused && genesisAt) refused = genesisShape(batch, ops);
-      if (!refused) { try { ordersRoot = ordersRootOf(ops); } catch (e) { refused = `its ops do not hash (${e.message})`; } }
+      if (!refused) { try { ordersRoot = rootsOf.orders(ops); } catch (e) { refused = `its ops do not hash (${e.message})`; } }
 
       let fills = [], sigs = { ok: true, why: null }, fillsRoot, bookHash, myRoot, broke = null, genWhy = null;
       const ep = safeInt(batch.epoch) ? Number(batch.epoch) : 0, seqTo = safeInt(batch.seqTo) ? Number(batch.seqTo) : 0;
@@ -516,9 +569,9 @@ export function createMiner({
         const t1c = process.hrtime.bigint(); state.flush(); m.commitMs += Number(process.hrtime.bigint() - t1c) / 1e6;
         if (tamper) fills = tamper(batch, fills);                               // TEST HOOK: a Byzantine miner
         const t2 = process.hrtime.bigint();
-        fillsRoot = fillsRootOf(fills);
+        fillsRoot = rootsOf.fills(fills);
         bookHash = (batch.bookHash && batch.bookHash !== ZERO32) ? state.bookHash() : ZERO32;
-        myRoot = batchRootOf({ shard: String(shard), epoch: ep, index: bi, seqFrom: Number(batch.seqFrom), seqTo, prevRoot: batch.prevRoot || ZERO32, ordersRoot, fillsRoot, bookHash });
+        myRoot = rootsOf.batch({ shard: String(shard), epoch: ep, index: bi, seqFrom: Number(batch.seqFrom), seqTo, prevRoot: batch.prevRoot || ZERO32, ordersRoot, fillsRoot, bookHash });
         // the genesis LINK: its prevRoot must be genesisRootOf(this shard, its descriptor, THIS miner's own commitment to
         // the book the ops built) — which proves the carried book is the one every agreeing miner now holds
         if (genesisAt && !genWhy) {
@@ -556,8 +609,9 @@ export function createMiner({
       if (cause) vote.cause = cause;
       if (BUILD) vote.build = BUILD;
       // and that this build follows shard generations — what the engine counts before it will re-anchor a market
-      // (docs/L3-MINERS.md §7.4). Unsigned, like `build`.
-      vote.caps = [GEN_CAP];
+      // (docs/L3-MINERS.md §7.4) — rule-set 2 (§7.7) — and the per-market layout (§7.8). Unsigned, like `build`, under
+      // rule-set 1; SIGNED under rule-set 2 (voteDigestOf covers them there).
+      vote.caps = [GEN_CAP, RULES_CAP, LAYOUT_CAP];
 
       // ---- SIGN ONCE (signed.js) ----
       const digest = voteDigestOf(vote);
@@ -567,7 +621,7 @@ export function createMiner({
         vote.sig = await signDigest(account, digest);
         // finality on chain: an agreeing miner also signs the L3Final RollaBookL3.attest verifies. The fields it covers
         // travel with the vote, so a reader can check the signature without the batch. A dissent signs nothing.
-        if (ok && finalDomain) {
+        if (ok && finalDomain && !FINAL_AT_FINALITY) {
           vote.final = { book: finalBook, chainId: Number(dom.chainId), shardId: sid, index: bi, batchRoot: myRoot, prevRoot: batch.prevRoot || ZERO32, fillsRoot, fills: fills.length };
           vote.finalSig = await signFinal(account, finalDomain, vote.final);   // sign.js: the bytes of lib/desk.js's signL3Final
         }
@@ -585,7 +639,7 @@ export function createMiner({
         else if (prior.inLog || bi <= signed.confirmed) m.alreadyInLog++;
         else {
           vote.sig = await signDigest(account, digest);
-          if (ok && finalDomain) {
+          if (ok && finalDomain && !FINAL_AT_FINALITY) {
             vote.final = { book: finalBook, chainId: Number(dom.chainId), shardId: sid, index: bi, batchRoot: myRoot, prevRoot: batch.prevRoot || ZERO32, fillsRoot, fills: fills.length };
             vote.finalSig = await signFinal(account, finalDomain, vote.final);   // sign.js: the bytes of lib/desk.js's signL3Final
           }
@@ -603,6 +657,8 @@ export function createMiner({
         logFn(`[l3miner] SELF-CONTRADICTION on ${shard}#${bi}: this miner already signed a vote for that batch (${prior.vote ? `root ${String(prior.vote.batchRoot).slice(0, 12)}…, ok ${prior.vote.ok}` : `digest ${prior.digest.slice(0, 12)}…`}) and now computes root ${String(myRoot).slice(0, 12)}…, ok ${ok} — it publishes NOTHING new for it (a second signature for one index is equivocation). What it signed stands; ${m.selfContradictions} such batch(es) so far`);
       }
 
+      // rule-set 2: what this miner would sign as L3Final for this batch, kept until its own quorum calls it final
+      if (FINAL_AT_FINALITY && ok && finalDomain && mine) rememberAgreed(bi, { book: finalBook, chainId: Number(dom.chainId), shardId: sid, index: bi, batchRoot: myRoot, prevRoot: batch.prevRoot || ZERO32, fillsRoot, fills: fills.length });
       index = bi; prevRoot = batch.batchRoot || myRoot; epoch = ep; offset = off;
       if (bookHash !== ZERO32 && !refused && !broke) lastBookHash = bookHash;
       m.batches++; m.lastAt = Date.now(); m.lastOffset = off; sinceCp++; sinceBoundary++;
@@ -649,7 +705,7 @@ export function createMiner({
       // the vote joins the append pipeline: the next batch is verified while this vote is in flight (a vote
       // used to cost one log round trip per batch — on RunPod the miners fell 12 s behind a sequencer they
       // could verify 10× faster than it fed them, with the broker 100–300 ms away)
-      queueVote(send, () => {
+      queueVote(send, t6, () => {
         if (quorum) { quorum.announce(batch, { fills: broke || refused ? null : fills.length }); resumeVotes(); }
         onBatch && onBatch({ batch, vote, fills, ok });
         send && onVote && onVote(send);
@@ -660,6 +716,36 @@ export function createMiner({
       stalled = `batch ${batch?.index}: ${e.message}`;
     }
   }
+  // ------------------------------------------------------------- rule-set 2: L3Final at finality
+  // Under rule-set 2 a vote carries no finality signature. When this miner's own view of the quorum calls a batch FINAL
+  // and this miner AGREED with it (the L3Final it would have signed at vote time under rule-set 1 is kept in `agreed`),
+  // it signs that L3Final now and publishes { t: 'final', … } on the votes topic, after its vote. The signature is
+  // deterministic (RFC 6979), so a resend is the same bytes; at most one per index is queued by this process.
+  const agreed = new Map(), finalsSent = new Set(), finalsQ = []; let finalsPump = null;
+  const AGREED_KEEP = Math.max(64, Number(env.L3_FINAL_KEEP || 4096));
+  function rememberAgreed(i, final) { agreed.set(i, final); while (agreed.size > AGREED_KEEP) agreed.delete(agreed.keys().next().value); }
+  function onOwnFinal(f) {
+    if (!FINAL_AT_FINALITY || !finalDomain) return;
+    const i = Number(f.index), a = agreed.get(i);
+    if (!a || a.batchRoot !== f.batchRoot || finalsSent.has(i)) return;
+    finalsSent.add(i); if (finalsSent.size > AGREED_KEEP) finalsSent.delete(finalsSent.values().next().value);
+    agreed.delete(i);
+    (async () => {
+      const finalSig = await signFinal(account, finalDomain, a);
+      finalsQ.push({ t: 'final', shard: String(shard), index: i, miner: address, batchRoot: a.batchRoot, fills: a.fills, final: a, finalSig, at: Date.now() });
+      pumpFinals();
+    })().catch((e) => { m.errors++; logFn(`[l3miner] ${shard}: the finality signature for batch ${i} failed (${e.message})`); });
+  }
+  function pumpFinals() {
+    if (finalsPump || stopping) return;
+    finalsPump = (async () => {
+      while (finalsQ.length && !stopping) {
+        try { await log.append(votes, finalsQ[0]); finalsQ.shift(); m.finalsSent = (m.finalsSent || 0) + 1; }
+        catch (e) { m.finalFailures = (m.finalFailures || 0) + 1; await new Promise((r) => { const t = setTimeout(r, 1000); t.unref?.(); }); }
+      }
+    })().finally(() => { finalsPump = null; if (finalsQ.length && !stopping) pumpFinals(); });
+  }
+
   // ------------------------------------------------------------- the vote pipeline
   /// votes go out in index order, as many per produce request as are waiting; a refusing log keeps them (in
   /// order) and retries — the miner keeps verifying meanwhile, and its health says votes are waiting.
@@ -667,15 +753,20 @@ export function createMiner({
   /// rides the same queue so that its `after` — the quorum is told the batch, the hooks fire — keeps its place.
   /// Each vote the log takes is marked in the signing record (signed.confirm): what is not marked is sent again at boot.
   const votesPending = [], votesRetry = []; let votePump = null, voteRetryTimer = null;
-  function queueVote(vote, after) { votesPending.push({ vote, after }); pumpVotes(); }
+  function queueVote(vote, t6, after) { votesPending.push({ vote, t6, tq: STAMPS && t6 ? wallUs() : 0, after }); pumpVotes(); }
+  /// what goes over the wire for one queued vote: the signed vote itself, plus the three unsigned hop stamps (t6 when
+  /// the batch was handed to this miner, tq when the vote was queued, t7 now — the vote is being handed to the log
+  /// client). A COPY: the object in the signing record and the outbox stays exactly what was signed.
+  const wire = (g, t7) => (STAMPS && g.t6 ? { ...g.vote, t6: g.t6, tq: g.tq, t7 } : g.vote);
   function pumpVotes() {
     if (!votePump) votePump = (async () => { try { await pumpVotesLoop(); } catch (e) { logFn(`[l3miner] vote pipeline: ${e.message}`); } finally { votePump = null; if (votesPending.length) pumpVotes(); } })();
     return votePump;
   }
   async function sendVotes(group) {
     const real = group.filter((g) => g.vote);
-    if (real.length > 1 && typeof log.appendMany === 'function') await log.appendMany(votes, real.map((g) => g.vote));
-    else for (const g of real) await log.append(votes, g.vote);
+    const t7 = STAMPS ? wallUs() : 0;                                      // T7: the vote(s) handed to the log client
+    if (real.length > 1 && typeof log.appendMany === 'function') await log.appendMany(votes, real.map((g) => wire(g, t7)));
+    else for (const g of real) await log.append(votes, wire(g, t7));
     if (real.length) signed.confirm(Math.max(...real.map((g) => Number(g.vote.index))));
   }
   async function pumpVotesLoop() {
@@ -690,7 +781,7 @@ export function createMiner({
   async function drainVotes() {
     while (votesRetry.length) {
       const g = votesRetry[0];
-      try { if (g.vote) { await log.append(votes, g.vote); signed.confirm(Number(g.vote.index)); } votesRetry.shift(); m.voteRetried++; runAfter(g); } catch { armVoteRetry(); return; }
+      try { if (g.vote) { await log.append(votes, wire(g, STAMPS ? wallUs() : 0)); signed.confirm(Number(g.vote.index)); } votesRetry.shift(); m.voteRetried++; runAfter(g); } catch { armVoteRetry(); return; }
     }
   }
   function armVoteRetry() { if (voteRetryTimer || stopping) return; voteRetryTimer = setTimeout(() => { voteRetryTimer = null; pumpVotes(); }, 1000); voteRetryTimer.unref?.(); }
@@ -705,7 +796,7 @@ export function createMiner({
     if (!list.length) return;
     m.resentAtBoot += list.length;
     logFn(`[l3miner] ${shard}: re-sending ${list.length} vote(s) this miner signed and the log never confirmed (batches ${list[0].index}..${list[list.length - 1].index})`);
-    for (const vote of list) queueVote(vote, null);
+    for (const vote of list) queueVote(vote, 0, null);
   }
 
   // ------------------------------------------------------------- its own view of the votes
@@ -779,7 +870,7 @@ export function createMiner({
       for (const op of ops) { const r = state.apply(op); if (r.fills?.length) fills.push(...r.fills); }
       state.flush();
       const bookHash = (batch.bookHash && batch.bookHash !== ZERO32) ? state.bookHash() : ZERO32;
-      const myRoot = batchRootOf({ shard: String(shard), epoch: Number(batch.epoch), index: Number(batch.index), seqFrom: Number(batch.seqFrom), seqTo: Number(batch.seqTo), prevRoot: batch.prevRoot || ZERO32, ordersRoot: ordersRootOf(ops), fillsRoot: fillsRootOf(fills), bookHash });
+      const myRoot = rootsOf.batch({ shard: String(shard), epoch: Number(batch.epoch), index: Number(batch.index), seqFrom: Number(batch.seqFrom), seqTo: Number(batch.seqTo), prevRoot: batch.prevRoot || ZERO32, ordersRoot: rootsOf.orders(ops), fillsRoot: rootsOf.fills(fills), bookHash });
       const signed = rec.root || votedRoot(Number(batch.index)) || batch.batchRoot;
       if (myRoot !== signed) { refused = `journal batch ${batch.index} no longer reproduces the root this miner signed`; return false; }
       if (myRoot !== batch.batchRoot) dissented++;
@@ -833,7 +924,7 @@ export function createMiner({
   }
   async function start() {
     if (started) return api; started = true;
-    if (!newBook && env.L3_NATIVE === '1') {            // the native backend, resolved before anything is applied
+    if (!newBook && env.L3_NATIVE === '1' && !NATIVE_REPLAY) {   // the bookd backend, resolved before anything is applied
       make = await bookFactory({ env, dir, logger: logFn });
       state.close(); state = newState();
     }
@@ -981,7 +1072,7 @@ export function createMiner({
   const healthy = () => !stalled && m.dissents === 0 && votesRetry.length === 0 && (sealed || m.lastAt === 0 || lagSeconds() * 1000 < staleMs * 20);   // a sealed chain is closed, not lagging
   function status() {
     return {
-      shard: String(shard), miner: account.address, build: BUILD || null, caps: [GEN_CAP], generation: GEN, sealed, log: log.kind, index, epoch, offset, stalled,
+      shard: String(shard), miner: account.address, build: BUILD || null, caps: [GEN_CAP, RULES_CAP, LAYOUT_CAP], generation: GEN, rules: RULES.version, threshold: FINAL_AT_FINALITY ? THRESHOLD : threshold, finalsPending: finalsQ.length, sealed, log: log.kind, index, epoch, offset, stalled,
       resting: state.size, bookHash: lastBookHash, prevRoot, finalBook,
       // why it dissents, by cause, and the last one with both sides; what it passed over; what it would not sign twice
       dissentsBy: { ...dissentsBy }, lastDissent, lastIgnored, selfContradiction: contradiction, signed: signed.stats(), prepared, votesPausedAt: votesPaused,
@@ -992,6 +1083,7 @@ export function createMiner({
       quorum: quorum ? quorum.status() : null,
       rewards: rewards ? { accrued: rewards.accruedOf(address).toString(), debt: rewards.debtOf(address).toString(), lifetime: rewards.state().lifetime[address] || null } : null,
       state: state.stat(),
+      native: NATIVE_REPLAY ? { replay: true, core: !!NR, roots: NR ? NR.stats() : null, books: { ...coreStats } } : null,
     };
   }
   /// a Merkle proof of one fill against a batch's fillsRoot — the challenge proof of docs/L3-MINERS.md §5.

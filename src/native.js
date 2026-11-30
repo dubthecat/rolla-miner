@@ -32,7 +32,7 @@ import { decodeCommitProof } from './miner/commit.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BIN = path.resolve(HERE, '../native/book/bookd');
-const OP = { ADD: 1, CANCEL: 2, DEPTH: 3, BEST: 4, ORDERS: 5, PREVIEW: 6, GET: 7, STAT: 8, SYNC: 9, COMMIT: 10, CPROOF: 11 };
+const OP = { ADD: 1, CANCEL: 2, DEPTH: 3, BEST: 4, ORDERS: 5, PREVIEW: 6, GET: 7, STAT: 8, SYNC: 9, COMMIT: 10, CPROOF: 11, ADD_REM: 12 };
 const CK = { INSERT: 1, REMOVE: 2, SET: 3 };
 const REASON = [null, 'duplicate', 'bad order', 'would cross', 'off tick', 'price out of range', 'size overflow', 'book full'];
 const NO_TICK = -(2n ** 63n);
@@ -173,9 +173,14 @@ export function createNativeBook(opts = {}) {
   function addFrame(o) {
     const tick = tickOf(BigInt(o.price));
     if (tick === null) return null;
-    const f = new Frame(48);
-    f.u8(OP.ADD).u64(idOf(o.hash)).u64(uidOf(o.user)).u8(o.buy ? 1 : 0).u8(0)
+    // `remaining` (a genesis carry, docs/L3-MINERS.md §7.4): ADD_REM, which matches and rests what is left while the
+    // order keeps its signed size — matcher.js's add({ …, remaining }). Before it existed this client sent the full
+    // size and a native miner dissented on any genesis that carried a partly filled order.
+    const rem = o.remaining == null ? null : BigInt(o.remaining);
+    const f = new Frame(64);
+    f.u8(rem === null ? OP.ADD : OP.ADD_REM).u64(idOf(o.hash)).u64(uidOf(o.user)).u8(o.buy ? 1 : 0).u8(0)
      .u32((o.postOnly ? 1 : 0) | (o.ioc ? 2 : 0)).i64(tick).u128(BigInt(o.size));
+    if (rem !== null) f.u128(rem);
     return f.done();
   }
   function addReply(o, r) {

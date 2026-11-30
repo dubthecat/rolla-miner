@@ -32,8 +32,18 @@ test('shard generations: a row naming its shard is followed when it is a generat
   const rows = [{ market: 19102, outcome: 0, shard: '19102.g2' }, { market: 19102, outcome: 1, shard: '19102.g2' }, { market: 20105, outcome: 0 }, { market: 19260, outcome: 0, shard: '19261.g2' },
     { market: 19261, outcome: 0, shard: '19261.g1' }, { market: 7, outcome: 0, shard: 7 }, { market: 8, outcome: 0, shard: '8' }];
   assert.deepEqual(shardsOfMarkets(rows), ['7', '8', '19102.g2', '19260', '19261', '20105']);
-  // by outcome: the engine names `market-outcome.gN`; a market-wide name is not the book's own base
-  assert.deepEqual(shardsOfMarkets([{ market: 5, outcome: 1, shard: '5-1.g3' }, { market: 5, outcome: 0, shard: '5.g2' }], { byOutcome: true }), ['5-0', '5-1.g3']);
+  // by outcome: the engine names `market-outcome.gN`; since the per-market layout (§7.8) a market-wide name of the row's
+  // own market is followed too (an engine whose markets mix the layouts), but never another outcome's base
+  assert.deepEqual(shardsOfMarkets([{ market: 5, outcome: 1, shard: '5-1.g3' }, { market: 5, outcome: 0, shard: '5.g2' }], { byOutcome: true }), ['5-1.g3', '5.g2']);
+  assert.deepEqual(shardsOfMarkets([{ market: 5, outcome: 0, shard: '5-1.g3' }], { byOutcome: true }), ['5-0']);
+});
+
+test('per-market layout (§7.8): a row naming its OWN outcome shard is followed whatever byOutcome says; another outcome\'s or another market\'s is not', () => {
+  const rows = [{ market: 19102, outcome: 0, shard: '19102-0.g2' }, { market: 19102, outcome: 1, shard: '19102-1.g2' }, { market: 20105, outcome: 0, shard: '20105' },
+    { market: 300, outcome: 0, shard: '300-0' }, { market: 300, outcome: 1, shard: '300-1' },               // created with the outcome layout: generation 1
+    { market: 9, outcome: 0, shard: '9-1.g2' }, { market: 10, outcome: 1, shard: '11-1.g2' }];               // the wrong outcome, the wrong market
+  assert.deepEqual(shardsOfMarkets(rows), ['9', '10', '300-0', '300-1', '19102-0.g2', '19102-1.g2', '20105']);
+  assert.deepEqual(shardsOfMarkets(rows, { byOutcome: true }), ['9-0', '10-1', '300-0', '300-1', '19102-0.g2', '19102-1.g2', '20105']);
 });
 
 test('shard generations: the engine re-anchors a market — the fleet starts `<base>.g2` at the next poll and lets the sealed generation go', async () => {

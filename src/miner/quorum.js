@@ -34,10 +34,17 @@
 // AND IT CHECKS WHAT A VOTE CARRIES BESIDES ITS SIGNATURE. A vote's signature covers its roots; it does not cover
 // `fills` or `finalSig`, and `finalSig` is what goes on chain. With a `finalDomain` (the engine's rig) the finality
 // signature must recover to the voter over the L3Final the BATCH implies — see judgeFinal().
-import { voteDigestOf, batchRootOf, shardId, merkleRoot, AbiWords, keccak, hex, ZERO32 } from './merkle.js';
+import { voteDigestOf, batchRootOf, shardId, merkleRoot, AbiWords, keccak, hex, ZERO32, shardRulesOf } from './merkle.js';
 import { recoverDigestSigner, recoverSigner, eip191Digest, domainSeparator, keccak256 } from './verify.js';
 
 const lower = (a) => String(a || '').toLowerCase();
+/// this host's wall clock in integer microseconds — the clock miner.js stamps a vote's T6/T7 on (performance.now()
+/// anchored at process start). The quorum stamps each vote's ARRIVAL on it (`rx`), so a reader holding the hosts'
+/// measured clock offsets can split T5→T8 along the deciding vote across machines (engine/l3/scorecard/hops.js).
+const wallUs = () => Math.round((performance.timeOrigin + performance.now()) * 1000);
+/// a hop stamp as a vote carries it: a positive safe integer of microseconds, or nothing. Unsigned and untrusted —
+/// it is a measurement a miner volunteers, never an input to anything the quorum decides.
+const stampOf = (x) => (Number.isSafeInteger(x) && x > 0 ? x : null);
 const SIG = /^0x[0-9a-fA-F]{130}$/;
 const hasSig = (v) => !!v && typeof v.finalSig === 'string' && SIG.test(v.finalSig);
 /// the fillsRoot of a batch with no fills: the one fill count a root gives away (merkle.js binds the count into the
@@ -114,7 +121,13 @@ const EQUIVOCATORS_MAX = 4096;
  *                not also mean "as many as anyone likes"
  */
 export function createQuorum({ threshold = 2, miners = null, haltAfter = 1, keep = Math.max(16, Number(process.env.L3_QUORUM_KEEP || 512)), pending = null,
-  verify = null, verifier = null, finalDomain = null, maxVoters = 64, rewards = null, onFinal = null, onFork = null, logger = null } = {}) {
+  verify = null, verifier = null, finalDomain = null, maxVoters = 64, rewards = null, onFinal = null, onFork = null, logger = null, rules = 1 } = {}) {
+  // RULE-SET (generation.js RULESETS; docs/L3-MINERS.md §7.7). 1: today's — an agreeing vote's own finalSig is what goes
+  // to attest. 2: a vote carries NO finality signature (one that does is stripped and counted: a rule-set-2 miner signs
+  // L3Final only once the batch is final); finality signatures arrive as { t: 'final' } records from miners that AGREED,
+  // each judged exactly as a vote's finalSig was (judgeFinal); a vote must be for a rule-set-2 shard string (its digest
+  // then signs its caps — merkle.js voteDigestOf). The threshold is the caller's (generation.js thresholdFor).
+  const R2 = Number(rules && typeof rules === 'object' ? rules.version : rules) >= 2;
   const allow = miners ? new Set([...miners].map((a) => String(a).toLowerCase())) : null;
   const pendingKeep = Math.max(keep, 1, Number(pending != null ? pending : (process.env.L3_QUORUM_PENDING || 4096)) || 0);
   const batches = new Map();        // index → { batch, root, votes: Map<miner, vote>, agree: Set, dissent: Map, finals: Map, fills, final }
@@ -134,7 +147,8 @@ export function createQuorum({ threshold = 2, miners = null, haltAfter = 1, keep
   const dissentLog = [];
   const resolved = [];              // forks a later quorum settled, newest last, bounded
   const stats = { batches: 0, votes: 0, dissents: 0, dissentsAbsorbed: 0, stale: 0, unknown: 0, bad: 0, finalized: 0, forksResolved: 0,
-    dropped: 0, ahead: 0, untracked: 0, crowded: 0, badFinalSig: 0, badFills: 0, dissentsBy: {} };
+    dropped: 0, ahead: 0, untracked: 0, crowded: 0, badFinalSig: 0, badFills: 0, stamped: 0, dissentsBy: {},
+    finalRecords: 0, finalRecordsRefused: 0, finalRecordsParked: 0, finalSigAtVote: 0 };
   let finalIndex = -1, head = -1, halted = false, prevRoot = ZERO32, prevIndex = -1;
   let held = false;                 // hold(): nothing above finalIndex is dropped or refused (a replay in progress)
   let dropCursor = 0;               // every index below this and above finalIndex + 1 has been through bound()
@@ -145,7 +159,7 @@ export function createQuorum({ threshold = 2, miners = null, haltAfter = 1, keep
 
   const slotOf = (index) => {
     let s = batches.get(index);
-    if (!s) { s = { index, batch: null, root: null, votes: new Map(), agree: new Set(), dissent: new Map(), finals: new Map(), fills: null, final: false, at: Date.now() }; batches.set(index, s); }
+    if (!s) { s = { index, batch: null, root: null, votes: new Map(), agree: new Set(), dissent: new Map(), finals: new Map(), fills: null, final: false, at: Date.now(), rx: null, recs: null }; batches.set(index, s); }
     return s;
   };
   function fork(index, why, extra = {}) {
@@ -282,8 +296,11 @@ export function createQuorum({ threshold = 2, miners = null, haltAfter = 1, keep
       return { ok: false, slot: s };
     }
     if (index > prevIndex) { prevRoot = root; prevIndex = index; }
-    // votes may have arrived before the batch did
+    // votes may have arrived before the batch did (and, rule-set 2, finality records)
     for (const v of s.votes.values()) { if (finalDomain) judgeFinal(s, v, null); classify(s, v); }
+    // rule-set 2: the final records that arrived before the batch, kept only from miners whose vote AGREED
+    if (R2 && s.early) { for (const [m, r] of s.early) if (s.agree.has(m)) { if (!s.recs) s.recs = new Map(); if (!s.recs.has(m)) s.recs.set(m, r); } else stats.finalRecordsRefused++; s.early = null; }
+    if (R2 && finalDomain && s.recs) for (const r of s.recs.values()) judgeFinal(s, r, null);
     settleFinality(s);
     prune();
     return { ok: true, slot: s };
@@ -418,9 +435,50 @@ export function createQuorum({ threshold = 2, miners = null, haltAfter = 1, keep
     return [recoverDigestSigner(digest, v.sig), finalDigest ? recoverSigner(finalDigest, v.finalSig) : null];
   }
 
+  /// RULE-SET 2: a miner's finality signature, published once the batch is final in its view — { t: 'final', shard,
+  /// index, miner, batchRoot, fills, final, finalSig }. Taken only from a miner whose vote for that batch AGREED (it
+  /// comes after that vote on the same topic), over the batch's own L3Final (judgeFinal); with no finalDomain, held as
+  /// sent (a miner's own quorum attests nothing). → { ok, why?, record: 'final' }
+  async function finalRecord(r) {
+    const out = (ok, why) => { if (ok) stats.finalRecords++; else stats.finalRecordsRefused++; return { ok, why, record: 'final' }; };
+    if (!R2) return out(false, 'finality records belong to rule-set-2 shards; on this one a vote carries its own');
+    const index = Number(r.index);
+    if (!Number.isInteger(index) || index < 0 || typeof r.miner !== 'string' || !hasSig(r)) return out(false, 'malformed finality record');
+    if (shardRulesOf(r.shard) < 2) return out(false, 'a finality record for a rule-set-1 shard string');
+    const s = batches.get(index); if (!s) return out(false, 'no such batch held (stale, or ahead of its votes)');
+    const miner = r.miner.toLowerCase(); const name = names.get(miner) || miner;
+    const v = { miner: name, ok: true, batchRoot: String(r.batchRoot), finalSig: r.finalSig, fills: r.fills, final: r.final || null };
+    // THE BATCH IS NOT HERE YET (the review of 2026-11-30): a restarted engine re-reads the votes topic from offset 0
+    // while it re-announces the batches below its checkpoint a little later, so a batch's votes AND its final records
+    // can both arrive before the batch. Refused, a record was gone for good — miners never re-send one — the batch
+    // finalized on its votes with no finality signature, and attest stopped at it for every later batch of the shard.
+    // So a record for a batch not yet announced is PARKED with its slot (one per miner, from a miner that has a vote
+    // stored there, bounded like the votes) and judged when announce() classifies the votes.
+    if (!s.batch) {
+      if (allow && !allow.has(miner)) return out(false, 'not a known miner');
+      if (!s.votes.has(name)) return out(false, 'a finality record before its miner\'s vote for that batch');
+      if (!s.early) s.early = new Map();
+      s.early.set(name, v); stats.finalRecordsParked++;
+      return out(true, null);
+    }
+    if (!s.agree.has(name)) return out(false, 'only a miner whose vote agreed with the batch may finalize it');
+    if (!s.recs) s.recs = new Map();
+    const had = s.recs.get(name); if (had && had.finalSig === v.finalSig) return out(true, null);
+    s.recs.set(name, v);
+    if (finalDomain) judgeFinal(s, v, null);
+    return out(true, null);
+  }
+
   /// one signed vote. Returns { ok, why?, final?, agree?, dissent? }.
   async function vote(v) {
+    const rx = wallUs();                                     // the vote's arrival, before any of the work below (hop stamps)
+    if (v && typeof v === 'object' && v.t === 'final') return finalRecord(v);
     if (!v || typeof v !== 'object' || !Number.isFinite(Number(v.index))) { stats.bad++; return { ok: false, why: 'malformed' }; }
+    if (R2) {
+      if (shardRulesOf(v.shard) < 2) { stats.bad++; return { ok: false, why: 'a vote for a rule-set-1 shard string, on a rule-set-2 chain' }; }
+      // a finality signature at vote time is what rule-set 2 forbids: never used — the vote itself still counts
+      if (v.finalSig != null || v.final != null) { stats.finalSigAtVote++; const { finalSig: _fs, final: _f, ...rest } = v; v = rest; }
+    }
     const index = Number(v.index);
     // The stale test comes FIRST because recovering the signer is the single most expensive thing this process does
     // — 254 µs of secp256k1 per vote — and a vote for a batch already finalized and pruned is discarded whatever it
@@ -473,6 +531,9 @@ export function createQuorum({ threshold = 2, miners = null, haltAfter = 1, keep
     const cur = again ? had : vv;
     if (!again) s.votes.set(signer, vv);
     else if (!hasSig(had) && hasSig(vv)) { had.finalSig = vv.finalSig; had.final = vv.final; had.fills = vv.fills; }
+    // HOP STAMPS (docs/L3-SCORECARD.md, the multi-host section): when this miner's first copy of the vote arrived, on
+    // this host's clock. Kept beside the vote, never on it — a field a miner could also send is not a measurement.
+    if (!again && (stampOf(vv.t6) || stampOf(vv.t7) || stampOf(vv.tq))) { if (!s.rx) s.rx = new Map(); s.rx.set(name, rx); stats.stamped++; }
     stats.votes++;
     if (finalDomain) judgeFinal(s, again ? { ...had, finalSig: vv.finalSig, fills: vv.fills, final: vv.final } : vv, pre);
     classify(s, cur);
@@ -504,8 +565,18 @@ export function createQuorum({ threshold = 2, miners = null, haltAfter = 1, keep
   function finalSigsOf(s) {
     const out = [];
     if (finalDomain) { const n = fillsOf(s); for (const m of s.agree) { const f = s.finals.get(m); if (f && !f.bad && f.fills === n) out.push({ miner: m, sig: f.sig, final: f.final }); } }
-    else for (const m of s.agree) { const v = s.votes.get(m); if (hasSig(v)) out.push({ miner: m, sig: v.finalSig, final: v.final || null }); }
+    else for (const m of s.agree) { const v = R2 ? (s.recs ? s.recs.get(m) : null) : s.votes.get(m); if (hasSig(v)) out.push({ miner: m, sig: v.finalSig, final: v.final || null }); }
     return out.sort((a, b) => (a.miner < b.miner ? -1 : a.miner > b.miner ? 1 : 0));
+  }
+
+  /// the agreeing votes' hop stamps, in the order they ARRIVED here: [{ miner, t6, tq, t7, rx }] — t6/tq/t7 on the miner's
+  /// clock as it sent them, rx on this host's. The threshold-th entry is the deciding vote. null when no agreeing
+  /// vote carried a stamp (a fleet that predates them), so onFinal's payload is unchanged for it.
+  function stampsOf(s) {
+    if (!s.rx) return null;
+    const out = [];
+    for (const m of s.agree) { const v = s.votes.get(m), rx = s.rx.get(m); if (v && rx) out.push({ miner: m, t6: stampOf(v.t6), tq: stampOf(v.tq), t7: stampOf(v.t7), rx }); }
+    return out.length ? out.sort((a, b) => a.rx - b.rx) : null;
   }
 
   /// advance finality through contiguous finalized batches, firing onFinal in order.
@@ -524,7 +595,7 @@ export function createQuorum({ threshold = 2, miners = null, haltAfter = 1, keep
       // the batch is final: every miner that agreed earns its µROLLA for it (rewards.js). Paying only the agreeing
       // set is the whole incentive — a miner that did not replay, or replayed differently, is not paid for it.
       const credit = rewards ? rewards.creditBatch({ epoch, index: next.index, fills, miners: [...next.agree] }) : null;
-      try { onFinal && onFinal({ index: next.index, epoch, fills, batch: next.batch, batchRoot: next.root, votes: next.agree.size, miners: [...next.agree], finalSigs: finalSigsOf(next), credit }); }
+      try { onFinal && onFinal({ index: next.index, epoch, fills, batch: next.batch, batchRoot: next.root, votes: next.agree.size, miners: [...next.agree], finalSigs: finalSigsOf(next), credit, stamps: stampsOf(next) }); }
       catch (e) { logger && logger(`[l3quorum] onFinal failed at ${next.index}: ${e.message}`); }
     }
   }
@@ -566,7 +637,7 @@ export function createQuorum({ threshold = 2, miners = null, haltAfter = 1, keep
       return r;
     },
     equivocators: () => [...equivocators],
-    threshold, pendingKeep,
+    threshold, pendingKeep, rules: R2 ? 2 : 1,
     /// resume after a fork has been judged off chain. Deliberately explicit: nothing clears a halt by itself.
     resume({ forget = false } = {}) { if (forget) { forks.length = 0; forksDropped = 0; openForks = 0; openAt.clear(); disagreeAt.clear(); } halted = false; settleFinality(); return { halted, forks: openForks }; },
     status() {
@@ -575,7 +646,7 @@ export function createQuorum({ threshold = 2, miners = null, haltAfter = 1, keep
       pending.sort((a, b) => a.index - b.index);
       // the dropped range finality has not passed; `reached`: finality is standing at it, and only a re-read moves it
       const hole = holeFrom != null && holeTo > finalIndex ? { from: Math.max(holeFrom, finalIndex + 1), to: holeTo, reached: finalIndex + 1 >= holeFrom && !batches.has(finalIndex + 1) } : null;
-      return { threshold, finalIndex, head, halted, forks: openForks, forksEvidenceDropped: forksDropped, resolvedForks: resolved.length, lastFork: forks.length ? forks[forks.length - 1] : null,
+      return { threshold, rules: R2 ? 2 : 1, finalIndex, head, halted, forks: openForks, forksEvidenceDropped: forksDropped, resolvedForks: resolved.length, lastFork: forks.length ? forks[forks.length - 1] : null,
                equivocators: [...equivocators], tracked: batches.size, pending: pending.slice(0, 16), ...stats, dissentsBy: { ...stats.dissentsBy },
                pendingKeep, held, hole, finalityChecked: !!finalDomain,
                rewards: rewards ? rewards.state() : null };

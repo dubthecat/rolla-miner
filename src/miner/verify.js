@@ -68,7 +68,18 @@ const putAddr = (b, off, a) => { const h = String(a).slice(2).toLowerCase(); if 
 // hex. A '|'-joined key was one key for { name: 'a|b', version: 'c' } and { name: 'a', version: 'b|c' }, and the
 // second domain got the first one's separator (verify-fast.test.mjs 'one separator per domain').
 const domainSeps = new Map();
+// and by the domain OBJECT first: a caller that hashes many orders under one domain object (the engine's door, a
+// miner's batch) skips building the key — a separator is a function of the four values, and a domain object that is
+// changed after its first use is not one this cache will answer for (it is frozen-by-contract: BOOK_DOMAIN builds a
+// new object per call), so a hit is checked against the values it was computed from
+const domainSepsByRef = new WeakMap();
 export function domainSeparator(d) {
+  if (d && typeof d === 'object') { const r = domainSepsByRef.get(d); if (r && r.name === d.name && r.version === d.version && r.chainId === d.chainId && r.verifyingContract === d.verifyingContract) return r.v; }
+  const v = domainSeparatorByValue(d);
+  if (d && typeof d === 'object') domainSepsByRef.set(d, { name: d.name, version: d.version, chainId: d.chainId, verifyingContract: d.verifyingContract, v });
+  return v;
+}
+function domainSeparatorByValue(d) {
   const key = JSON.stringify([`${d.name}`, `${d.version}`, String(BigInt(d.chainId)), String(d.verifyingContract).toLowerCase()]); const hit = domainSeps.get(key); if (hit) return hit;
   const b = new Uint8Array(160); b.set(DOMAIN_TYPEHASH, 0); b.set(keccak256(utf8(String(d.name))), 32); b.set(keccak256(utf8(String(d.version))), 64); putUint(b, 96, d.chainId); putAddr(b, 128, d.verifyingContract);
   const v = keccak256(b); domainSeps.set(key, v); return v;
@@ -239,7 +250,9 @@ export function createVerifier({ domain, workers = null, logger = null } = {}) {
   }
   const pool = [];
   for (let i = 0; i < n; i++) {
-    const w = new Worker(fileURLToPath(import.meta.url), { workerData: { role: ROLE, domain } });
+    // named: the kernel shows the thread as `l3-verify` (/proc/<pid>/task/<tid>/comm, Node ≥ 22; older Nodes ignore the
+    // option), which is how the lab's fit reads signature-recovery CPU apart from GC, libuv and the log reader
+    const w = new Worker(fileURLToPath(import.meta.url), { workerData: { role: ROLE, domain }, name: 'l3-verify' });
     const slot = { w, pending: new Map(), busy: 0, next: 1 };
     w.on('message', (m) => { const r = slot.pending.get(m.id); if (!r) return; slot.pending.delete(m.id); slot.busy--; if (!slot.busy) w.unref(); r(m.out); });
     w.on('error', (e) => { stats.failures++; logger && logger(`[l3verify] worker died: ${e.message}`); for (const r of slot.pending.values()) r(null); slot.pending.clear(); slot.busy = 0; });

@@ -347,9 +347,32 @@ export function batchRootOf(b) {
     .bytes32(b.prevRoot || ZERO32).bytes32(b.ordersRoot).bytes32(b.fillsRoot).bytes32(b.bookHash || ZERO32);
   return keccak(w.done());
 }
+/// the rule-set a shard string names (generation.js rulesOf has the meaning; this is only the spelling, kept here so
+/// the vote digest needs no import from generation.js, which imports this file): `<base>.g<N>.r<K>` → K, else 1
+const RULES_RE = /\.g[1-9]\d*\.r([1-9]\d*)$/;
+export const shardRulesOf = (shard) => { const m = RULES_RE.exec(String(shard ?? '')); return m ? Number(m[1]) : 1; };
+const VOTE_V2_TAG = keccak(new TextEncoder().encode('rolla.l3.vote.v2'));
+/// the vote's capabilities as one word: keccak256(utf8(the caps, sorted, de-duplicated, joined by ',')) — rule-set 2
+export const capsHashOf = (caps) => keccak(new TextEncoder().encode([...new Set((Array.isArray(caps) ? caps : []).map(String))].sort().join(',')));
 /// what a miner signs. It covers the miner's OWN roots and the sequencer's claimed root, so a vote cannot be
 /// replayed against a different batch, a different shard or a different claim.
+///
+/// RULE-SET 1 (every shard string without `.r<K>` — today's chains, byte for byte): the eight words below; `caps` and
+/// `build` ride outside it. RULE-SET 2 (`<base>.g<N>.r2`, generation.js): keccak256(abi.encode(keccak256("rolla.l3.vote.v2"),
+/// the same eight words, capsHashOf(v.caps))) — the capabilities a miner advertises are SIGNED, so what the engine
+/// counts before a re-anchor cannot be pasted onto someone else's vote. The shard string is inside both digests, so a
+/// vote cannot be moved from one rule-set to the other.
 export function voteDigestOf(v) {
+  if (shardRulesOf(v.shard) >= 2) {
+    const w = new Words(10)
+      .bytes32(VOTE_V2_TAG).bytes32(shardId(v.shard))
+      .uint(v.epoch, 8).uint(v.index, 8)
+      .bytes32(v.batchRoot).bytes32(v.claimed || ZERO32)
+      .bytes32(v.fillsRoot).bytes32(v.bookHash || ZERO32)
+      .bool(v.ok)
+      .bytes32(capsHashOf(v.caps));
+    return keccak(w.done());
+  }
   const w = new Words(8)
     .bytes32(shardId(v.shard))
     .uint(v.epoch, 8).uint(v.index, 8)

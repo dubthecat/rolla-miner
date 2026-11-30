@@ -35,7 +35,9 @@ import { orderHash, VERIFY } from './verify.js';
 import { accountFromKey, isBound, SIGN } from './sign.js';
 import { BOOK_DOMAIN, L3_ORDER_TYPES, l3OrderFor, serializeL3Order } from '../desk.js';
 
-const DEPLOYED = ['96eead7', 'e165158', 'e015af0'];      // e015af0: rolla-miner 44e2afb, the build the fleet is rolled to on 2026-11-29
+// e015af0: rolla-miner 44e2afb, the build the fleet is rolled to on 2026-11-29; 36dc9c0: proto's production commit, whose
+// miner is rolla-miner e4f967f (the build after it)
+const DEPLOYED = ['96eead7', 'e165158', 'e015af0', '36dc9c0'];
 const HERE = path.dirname(fileURLToPath(import.meta.url)), APP = path.resolve(HERE, '../../..');
 const SECP = createRequire(import.meta.url)('secp256k1');
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'l3compat-'));
@@ -82,7 +84,7 @@ async function loadOldOnce(sha) {
   const mod = (rel) => import(pathToFileURL(path.join(root, rel)).href);
   // the public miner repo may hold NOTHING outside engine/l3 but the three lib files: what was extracted is the proof
   const files = []; (function walk(d) { for (const e of fs.readdirSync(d, { withFileTypes: true })) { if (e.name === 'node_modules') continue; const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else files.push(path.relative(root, p)); } })(root);
-  return { sha, root, files, merkle: await mod('engine/l3/miner/merkle.js'), verify: await mod('engine/l3/miner/verify.js'), miner: await mod('engine/l3/miner/miner.js'), log: await mod('engine/l3/miner/log.js') };
+  return { sha, root, files, merkle: await mod('engine/l3/miner/merkle.js'), verify: await mod('engine/l3/miner/verify.js'), miner: await mod('engine/l3/miner/miner.js'), log: await mod('engine/l3/miner/log.js'), quorum: await mod('engine/l3/miner/quorum.js') };
 }
 
 // ------------------------------------------------------------------------------------------- what HEAD seals
@@ -268,18 +270,32 @@ for (const sha of DEPLOYED) {
         assert.equal(h.finalSig, o.finalSig, `${at}: the L3Final signature`);
         // what went over the wire is what was compared (the vote's own clock aside). HEAD's vote may also carry the
         // UNSIGNED annotations the deployed builds predate — `build` (which build is voting), `caps` (what it follows:
-        // ['gen'], shard generations — docs/L3-MINERS.md §7.4) and, on a dissent only, `cause` (miner.js) — outside the
+        // ['gen', 'rules2', 'layout'], shard generations, rule-set 2 and the per-market layout — docs/L3-MINERS.md §7.4, §7.7, §7.8) and, on a dissent only, `cause` (miner.js) — outside the
         // digest and both signatures, so a deployed reader ignores them. Nothing else may differ: every signed field and
         // every other byte is the deployed build's. (A deployed build may itself carry `build`: it is compared as-is.)
-        const { at: _a, caps: _ocaps, ...po } = was.pub.get(i), { at: _b, build: _build, cause: _cause, caps: _caps, ...ph } = now.pub.get(i);
+        // And the three hop stamps `t6` / `tq` / `t7` (the batch handed to the miner, the vote queued, the vote handed
+        // to the log: integer µs of the miner's wall clock, docs/L3-SCORECARD.md) — unsigned like `build`, and the
+        // clock's own, like `at`.
+        const { at: _a, caps: _ocaps, ...po } = was.pub.get(i), { at: _b, build: _build, cause: _cause, caps: _caps, t6: _t6, tq: _tq, t7: _t7, ...ph } = now.pub.get(i);
+        assert.ok(Number.isSafeInteger(_t6) && Number.isSafeInteger(_tq) && Number.isSafeInteger(_t7) && _t6 > 1.6e15 && _tq >= _t6 && _t7 >= _tq, `${at}: vote.t6 / vote.tq / vote.t7 are ${_t6} / ${_tq} / ${_t7}`);
+        assert.equal(voteDigestOf({ ...ph, t6: _t6, tq: _tq, t7: _t7 }), voteDigestOf(ph), `${at}: vote.t6 / vote.tq / vote.t7 is inside the digest`);
+        assert.equal(po.t6, undefined, `${at}: the deployed build stamps t6 (it predates it)`);
         if (po.build !== undefined) { assert.equal(typeof po.build, 'string'); delete po.build; }
         assert.ok(_build === undefined || (typeof _build === 'string' && _build.length > 0), `${at}: vote.build is ${_build}`);
         assert.equal(_cause, undefined, `${at}: an agreeing vote carries a dissent cause`);
-        assert.deepEqual(_caps, ['gen'], `${at}: vote.caps is ${JSON.stringify(_caps)}`);
+        // + rule-set 2 (§7.7) and the per-market layout (§7.8): still unsigned on these rule-set-1 shards, so the digest check below covers them
+        assert.deepEqual(_caps, ['gen', 'rules2', 'layout'], `${at}: vote.caps is ${JSON.stringify(_caps)}`);
         assert.equal(voteDigestOf({ ...ph, build: _build, caps: _caps }), voteDigestOf(ph), `${at}: vote.build / vote.caps is inside the digest`);
         assert.deepEqual(ph, po, `${at}: the published vote`);
         compared++;
       }
+      // and the DEPLOYED build's quorum — what an engine or a miner that predates the stamps runs — counts HEAD's
+      // stamped votes as it counts its own: every batch final, nothing refused
+      let finals = 0;
+      const q = old.quorum.createQuorum({ threshold: 1, miners: [headAccount.address], logger: () => { }, onFinal: () => { finals++; } });
+      for (const b of S.sealed) q.announce(b);
+      for (let i = 0; i < S.sealed.length; i++) { const r = await q.vote(now.pub.get(i)); assert.equal(r.ok, true, `${sha} ${S.shard}#${i}: the deployed quorum refuses HEAD's stamped vote — ${r.why}`); }
+      assert.equal(finals, S.sealed.length, `${sha} ${S.shard}: the deployed quorum finalized ${finals} of ${S.sealed.length} batches on HEAD's stamped votes`);
     }
     assert.ok(compared >= 360, `${compared} votes compared`);
     assert.equal(SIGN.mismatches, 0); assert.ok(SIGN.native > 600, `HEAD's miner signed natively ${SIGN.native} times`);

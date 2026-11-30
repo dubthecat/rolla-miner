@@ -46,7 +46,7 @@ export function createRootPool({ workers = null, minOps = null, logger = null, e
 
   const pool = [];
   for (let i = 0; i < n; i++) {
-    const w = new Worker(fileURLToPath(import.meta.url), { workerData: { role: ROLE } });
+    const w = new Worker(fileURLToPath(import.meta.url), { workerData: { role: ROLE }, name: 'l3-roots' });   // the thread's comm (see verify.js)
     const slot = { w, pending: new Map(), busy: 0, next: 1, dead: false };
     w.on('message', (m) => { const r = slot.pending.get(m.id); if (!r) return; slot.pending.delete(m.id); slot.busy--; if (!slot.busy) w.unref(); r(m.out); });
     w.on('error', (e) => { slot.dead = true; stats.failures++; logger && logger(`[l3roots] worker died: ${e.message}`); for (const r of slot.pending.values()) r(null); slot.pending.clear(); slot.busy = 0; });

@@ -166,7 +166,7 @@ void Book::unlink(u32 s) noexcept {
 }
 
 // --- add
-AddResult Book::add(u64 id, u64 user, bool buy, i64 tick, u128 size, u32 flags) noexcept {
+AddResult Book::add(u64 id, u64 user, bool buy, i64 tick, u128 size, u32 flags, bool has_rem, u128 rem_in) noexcept {
   AddResult r; fills_.clear();
   if (id == ID_EMPTY || id == ID_TOMB) { r.reason = R_BAD; ++rejects; hash_ = hash_mix(hash_mix(hash_, 0x12u), id); return r; }
   u32 dup = table_find(id);
@@ -177,6 +177,7 @@ AddResult Book::add(u64 id, u64 user, bool buy, i64 tick, u128 size, u32 flags) 
   r.seq = ++seq_; ++adds;
   hash_ = hash_mix(hash_mix(hash_mix(hash_mix(hash_mix(hash_mix(hash_, 1u), r.seq), id), user), (u64)tick),
                    ((u64)(size >> 64) ^ (u64)size) ^ ((u64)flags << 32) ^ (buy ? 1ull : 0ull));
+  if (has_rem) hash_ = hash_mix(hash_mix(hash_, 0x15u), (u64)(rem_in >> 64) ^ (u64)rem_in);   // a carry is part of the transcript
 
   auto& far_levels = buy ? ask_levels_ : bid_levels_;
   auto& far_map = buy ? ask_map_ : bid_map_;
@@ -184,10 +185,10 @@ AddResult Book::add(u64 id, u64 user, bool buy, i64 tick, u128 size, u32 flags) 
 
   if (flags & F_POST_ONLY) {
     i64 bt = crosses_down ? far_map.min_set() : far_map.max_set();
-    if (bt >= 0 && (crosses_down ? bt <= tick : bt >= tick)) { r.reason = R_WOULD_CROSS; r.remaining = size; ++rejects; return r; }
+    if (bt >= 0 && (crosses_down ? bt <= tick : bt >= tick)) { r.reason = R_WOULD_CROSS; r.remaining = has_rem ? rem_in : size; ++rejects; return r; }
   }
 
-  u128 rem = size;
+  u128 rem = has_rem ? rem_in : size;
   i64 t = crosses_down ? far_map.min_set() : far_map.max_set();
   while (t >= 0 && rem > 0 && (crosses_down ? t <= tick : t >= tick)) {
     Level& L = far_levels[(size_t)t];
@@ -229,6 +230,25 @@ AddResult Book::add(u64 id, u64 user, bool buy, i64 tick, u128 size, u32 flags) 
     r.rested = true;
   }
   return r;
+}
+
+bool Book::restore_order(u64 id, u64 user, bool buy, i64 tick, u128 size, u128 remaining, u32 flags, u64 seq) noexcept {
+  if (id == ID_EMPTY || id == ID_TOMB || table_find(id) != NIL) return false;
+  if (remaining == 0 || remaining > size || !ensure_tick(tick) || tick <= 0) return false;
+  Level& L = (buy ? bid_levels_ : ask_levels_)[(size_t)tick];
+  if (L.total > (~(u128)0) - remaining) return false;
+  u32 s = alloc_slot();
+  if (s == NIL) return false;
+  Order& o = slab_[s];
+  o.remaining = remaining; o.size = size; o.id = id; o.user = user; o.seq = seq; o.tick = tick;
+  o.prev = NIL; o.next = NIL; o.flags = flags; o.buy = buy; o.live = true;
+  link(s, buy, tick);
+  L.total += remaining;
+  (buy ? bid_map_ : ask_map_).set((size_t)tick);
+  table_insert(id, s);
+  ++resting_;
+  if (seq > seq_) seq_ = seq;
+  return true;
 }
 
 CancelResult Book::cancel(u64 id) noexcept {
@@ -357,6 +377,18 @@ int32_t book_add(void* b, uint64_t id, uint64_t user, int32_t buy, int64_t tick,
   out->nfills = r.nfills; out->reason = (uint32_t)r.reason; out->rested = r.rested ? 1 : 0;
   return 0;
 }
+int32_t book_add_rem(void* b, uint64_t id, uint64_t user, int32_t buy, int64_t tick, uint64_t size_lo, uint64_t size_hi, uint64_t rem_lo, uint64_t rem_hi, uint32_t flags, BookAddOut* out) {
+  if (!b || !out) return -1;
+  auto r = ((Book*)b)->add(id, user, buy != 0, tick, mk128(size_lo, size_hi), flags, true, mk128(rem_lo, rem_hi));
+  out->seq = r.seq; out->rem_lo = (uint64_t)r.remaining; out->rem_hi = (uint64_t)(r.remaining >> 64);
+  out->nfills = r.nfills; out->reason = (uint32_t)r.reason; out->rested = r.rested ? 1 : 0;
+  return 0;
+}
+int32_t book_restore_order(void* b, uint64_t id, uint64_t user, int32_t buy, int64_t tick, uint64_t size_lo, uint64_t size_hi, uint64_t rem_lo, uint64_t rem_hi, uint32_t flags, uint64_t seq) {
+  if (!b) return -1;
+  return ((Book*)b)->restore_order(id, user, buy != 0, tick, mk128(size_lo, size_hi), mk128(rem_lo, rem_hi), flags, seq) ? 1 : 0;
+}
+void book_set_seq(void* b, uint64_t seq) { if (b) ((Book*)b)->set_seq(seq); }
 int32_t book_cancel(void* b, uint64_t id, BookOrderOut* out) {
   if (!b || !out) return -1;
   auto c = ((Book*)b)->cancel(id);

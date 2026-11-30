@@ -32,43 +32,44 @@ constexpr uint64_t RC[24] = {
 };
 inline uint64_t rotl(uint64_t x, int n) noexcept { return (x << n) | (x >> (64 - n)); }
 
-// One round, with every lane index written out: g++ 11 at -O2 does not unroll the five-wide loops of the
-// textbook form (the `% 5` indexing survives), and that made a permutation 3.6 µs instead of ~0.3 µs — ten
-// times the cost of every tree operation. The lane map is the standard one, (x, y) at index x + 5y:
-// rho rotates lane (x, y) by r[x][y], pi moves it to (y, 2x + 3y), chi mixes each row, iota adds the constant.
-inline void f1600(uint64_t a[25]) noexcept {
-  uint64_t b[25], c0, c1, c2, c3, c4, d;
-  for (int r = 0; r < 24; ++r) {
-    // theta
-    c0 = a[0] ^ a[5] ^ a[10] ^ a[15] ^ a[20];
-    c1 = a[1] ^ a[6] ^ a[11] ^ a[16] ^ a[21];
-    c2 = a[2] ^ a[7] ^ a[12] ^ a[17] ^ a[22];
-    c3 = a[3] ^ a[8] ^ a[13] ^ a[18] ^ a[23];
-    c4 = a[4] ^ a[9] ^ a[14] ^ a[19] ^ a[24];
-    d = c4 ^ rotl(c1, 1); a[0] ^= d; a[5] ^= d; a[10] ^= d; a[15] ^= d; a[20] ^= d;
-    d = c0 ^ rotl(c2, 1); a[1] ^= d; a[6] ^= d; a[11] ^= d; a[16] ^= d; a[21] ^= d;
-    d = c1 ^ rotl(c3, 1); a[2] ^= d; a[7] ^= d; a[12] ^= d; a[17] ^= d; a[22] ^= d;
-    d = c2 ^ rotl(c4, 1); a[3] ^= d; a[8] ^= d; a[13] ^= d; a[18] ^= d; a[23] ^= d;
-    d = c3 ^ rotl(c0, 1); a[4] ^= d; a[9] ^= d; a[14] ^= d; a[19] ^= d; a[24] ^= d;
-    // rho + pi: b[y + 5·((2x + 3y) mod 5)] = rotl(a[x + 5y], r[x][y])
-    b[0]  = a[0];
-    b[10] = rotl(a[1], 1);   b[20] = rotl(a[2], 62);  b[5]  = rotl(a[3], 28);  b[15] = rotl(a[4], 27);
-    b[16] = rotl(a[5], 36);  b[1]  = rotl(a[6], 44);  b[11] = rotl(a[7], 6);   b[21] = rotl(a[8], 55);  b[6]  = rotl(a[9], 20);
-    b[7]  = rotl(a[10], 3);  b[17] = rotl(a[11], 10); b[2]  = rotl(a[12], 43); b[12] = rotl(a[13], 25); b[22] = rotl(a[14], 39);
-    b[23] = rotl(a[15], 41); b[8]  = rotl(a[16], 45); b[18] = rotl(a[17], 15); b[3]  = rotl(a[18], 21); b[13] = rotl(a[19], 8);
-    b[14] = rotl(a[20], 18); b[24] = rotl(a[21], 2);  b[9]  = rotl(a[22], 61); b[19] = rotl(a[23], 56); b[4]  = rotl(a[24], 14);
-    // chi, row by row: a[x] = b[x] ^ (~b[x+1] & b[x+2])
-    for (int j = 0; j < 25; j += 5) {
-      a[j]     = b[j]     ^ (~b[j + 1] & b[j + 2]);
-      a[j + 1] = b[j + 1] ^ (~b[j + 2] & b[j + 3]);
-      a[j + 2] = b[j + 2] ^ (~b[j + 3] & b[j + 4]);
-      a[j + 3] = b[j + 3] ^ (~b[j + 4] & b[j]);
-      a[j + 4] = b[j + 4] ^ (~b[j]     & b[j + 1]);
-    }
-    // iota
-    a[0] ^= RC[r];
-  }
+// The permutation with its 25 lanes in LOCAL variables and two rounds per loop iteration (A → E, then E → A), so
+// nothing is copied between rounds and the compiler can keep the state in registers. The first version (lanes in
+// the caller's array, a b[25] scratch, "every lane index written out" because g++ 11 -O2 left the textbook `% 5`
+// loops rolled at 3.6 µs) was ~1.1 µs; this form measured 25–40 % faster again on the bench box, on par with
+// XKCP's opt64 (what the `keccak` npm binding compiles), interleaved in one process — and it is the same function:
+// native-core.test.mjs and commit_test.cpp pin the published vectors and merkle.js's leaves. The rho offsets and
+// the pi lane map are the standard's, (x, y) at index x + 5y; each line of the round takes the five lanes that
+// land in one output row after rho + pi, then chi mixes the row; iota is folded into lane 0.
+// one round from lanes A.. into lanes E.., then the next from E.. into A.. (no copy between rounds)
+#define KECCAK_ROUND(A, E, rc) do { \
+  uint64_t C0 = A##00 ^ A##05 ^ A##10 ^ A##15 ^ A##20, C1 = A##01 ^ A##06 ^ A##11 ^ A##16 ^ A##21, \
+           C2 = A##02 ^ A##07 ^ A##12 ^ A##17 ^ A##22, C3 = A##03 ^ A##08 ^ A##13 ^ A##18 ^ A##23, \
+           C4 = A##04 ^ A##09 ^ A##14 ^ A##19 ^ A##24; \
+  uint64_t D0 = C4 ^ rotl(C1, 1), D1 = C0 ^ rotl(C2, 1), D2 = C1 ^ rotl(C3, 1), D3 = C2 ^ rotl(C4, 1), D4 = C3 ^ rotl(C0, 1); \
+  uint64_t B0, B1, B2, B3, B4; \
+  B0 = A##00 ^ D0; B1 = rotl(A##06 ^ D1, 44); B2 = rotl(A##12 ^ D2, 43); B3 = rotl(A##18 ^ D3, 21); B4 = rotl(A##24 ^ D4, 14); \
+  E##00 = B0 ^ (~B1 & B2) ^ (rc); E##01 = B1 ^ (~B2 & B3); E##02 = B2 ^ (~B3 & B4); E##03 = B3 ^ (~B4 & B0); E##04 = B4 ^ (~B0 & B1); \
+  B0 = rotl(A##03 ^ D3, 28); B1 = rotl(A##09 ^ D4, 20); B2 = rotl(A##10 ^ D0, 3); B3 = rotl(A##16 ^ D1, 45); B4 = rotl(A##22 ^ D2, 61); \
+  E##05 = B0 ^ (~B1 & B2); E##06 = B1 ^ (~B2 & B3); E##07 = B2 ^ (~B3 & B4); E##08 = B3 ^ (~B4 & B0); E##09 = B4 ^ (~B0 & B1); \
+  B0 = rotl(A##01 ^ D1, 1); B1 = rotl(A##07 ^ D2, 6); B2 = rotl(A##13 ^ D3, 25); B3 = rotl(A##19 ^ D4, 8); B4 = rotl(A##20 ^ D0, 18); \
+  E##10 = B0 ^ (~B1 & B2); E##11 = B1 ^ (~B2 & B3); E##12 = B2 ^ (~B3 & B4); E##13 = B3 ^ (~B4 & B0); E##14 = B4 ^ (~B0 & B1); \
+  B0 = rotl(A##04 ^ D4, 27); B1 = rotl(A##05 ^ D0, 36); B2 = rotl(A##11 ^ D1, 10); B3 = rotl(A##17 ^ D2, 15); B4 = rotl(A##23 ^ D3, 56); \
+  E##15 = B0 ^ (~B1 & B2); E##16 = B1 ^ (~B2 & B3); E##17 = B2 ^ (~B3 & B4); E##18 = B3 ^ (~B4 & B0); E##19 = B4 ^ (~B0 & B1); \
+  B0 = rotl(A##02 ^ D2, 62); B1 = rotl(A##08 ^ D3, 55); B2 = rotl(A##14 ^ D4, 39); B3 = rotl(A##15 ^ D0, 41); B4 = rotl(A##21 ^ D1, 2); \
+  E##20 = B0 ^ (~B1 & B2); E##21 = B1 ^ (~B2 & B3); E##22 = B2 ^ (~B3 & B4); E##23 = B3 ^ (~B4 & B0); E##24 = B4 ^ (~B0 & B1); \
+} while (0)
+inline void f1600(uint64_t s[25]) noexcept {
+  uint64_t a00 = s[0], a01 = s[1], a02 = s[2], a03 = s[3], a04 = s[4], a05 = s[5], a06 = s[6], a07 = s[7], a08 = s[8], a09 = s[9],
+           a10 = s[10], a11 = s[11], a12 = s[12], a13 = s[13], a14 = s[14], a15 = s[15], a16 = s[16], a17 = s[17], a18 = s[18], a19 = s[19],
+           a20 = s[20], a21 = s[21], a22 = s[22], a23 = s[23], a24 = s[24];
+  uint64_t e00, e01, e02, e03, e04, e05, e06, e07, e08, e09, e10, e11, e12, e13, e14, e15, e16, e17, e18, e19, e20, e21, e22, e23, e24;
+  for (int r = 0; r < 24; r += 2) { KECCAK_ROUND(a, e, RC[r]); KECCAK_ROUND(e, a, RC[r + 1]); }
+  s[0] = a00; s[1] = a01; s[2] = a02; s[3] = a03; s[4] = a04; s[5] = a05; s[6] = a06; s[7] = a07; s[8] = a08; s[9] = a09;
+  s[10] = a10; s[11] = a11; s[12] = a12; s[13] = a13; s[14] = a14; s[15] = a15; s[16] = a16; s[17] = a17; s[18] = a18; s[19] = a19;
+  s[20] = a20; s[21] = a21; s[22] = a22; s[23] = a23; s[24] = a24;
 }
+#undef KECCAK_ROUND
+
 inline uint64_t load64(const uint8_t* p) noexcept {
   uint64_t v = 0;
   for (int i = 7; i >= 0; --i) v = (v << 8) | p[i];

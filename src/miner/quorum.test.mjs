@@ -423,3 +423,28 @@ test('a dissent is classified from its two sides — ordersRoot, fillsRoot, book
   assert.equal(d4.cause, 'fillsRoot'); assert.equal(d4.build, null);
   assert.deepEqual(q.status().dissentsBy, { bookHash: 1, fillsRoot: 1 });
 });
+
+// ------------------------------------------------------------------------------------- 5 · the hop stamps
+// miner.js stamps every vote it sends with t6 (the batch handed to it) and t7 (the vote handed to the log), unsigned,
+// in µs of its own clock; the quorum stamps each agreeing vote's first arrival (rx) on its own, and onFinal hands
+// them over in arrival order — the threshold-th is the deciding vote (docs/L3-SCORECARD.md, the multi-host section).
+test('onFinal carries the agreeing votes\' hop stamps in arrival order; a copy is not re-stamped; a fleet without stamps gets null and an unchanged decision', async () => {
+  const [b0, b1] = chainOf(2);
+  const finals = [];
+  const q = createQuorum({ threshold: 2, miners: ['0xa', '0xb', '0xc'], verify: async (v) => v.miner, onFinal: (f) => finals.push(f) });
+  q.announce(b0); q.announce(b1);
+  const T = 1_800_000_000_000_000;
+  await q.vote(voteOf('0xb', b0, { t6: T + 10, tq: T + 300, t7: T + 900 }));
+  await q.vote(voteOf('0xb', b0, { t6: T + 11, tq: T + 301, t7: T + 901 }));                 // a resend: same signed statement
+  await q.vote(voteOf('0xc', b0, { t6: T + 5, t7: T + 400, t9: 'x' }));
+  assert.equal(finals.length, 1);
+  const s = finals[0].stamps;
+  assert.deepEqual(s.map((x) => [x.miner, x.t6, x.tq, x.t7]), [['0xb', T + 10, T + 300, T + 900], ['0xc', T + 5, null, T + 400]], 'arrival order, the first copy\'s stamps (tq when the miner sent one)');
+  assert.ok(s.every((x) => Number.isSafeInteger(x.rx) && x.rx > 1.6e15) && s[0].rx <= s[1].rx);
+  assert.equal(q.status().stamped, 2);
+  // unstamped votes, and garbage where a stamp should be: no stamps, and the batch finalizes all the same
+  await q.vote(voteOf('0xa', b1)); await q.vote(voteOf('0xc', b1, { t6: -4, t7: 'soon' }));
+  assert.equal(finals.length, 2); assert.equal(finals[1].stamps, null);
+  // a stamp is outside the vote digest (it rides the wire beside the signature)
+  assert.equal(voteDigestOf(voteOf('0xa', b0, { t6: T, tq: T, t7: T + 1 })), voteDigestOf(voteOf('0xa', b0)));
+});

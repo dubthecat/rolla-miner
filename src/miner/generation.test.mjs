@@ -23,7 +23,7 @@ test('generation 1 IS today\'s shard string: the same shardId and the same topic
     assert.equal(shardName(base, 1), base); assert.equal(shardName(base), base);
     assert.equal(shardId(shardName(base, 1)), shardId(base));
     assert.equal(ordersTopic(shardName(base, 1)), `orders.${base}`); assert.equal(votesTopic(shardName(base, 1)), `votes.${base}`);
-    assert.deepEqual(parseShard(base), { base, gen: 1, market: Number(base.split('-')[0]), outcome: base.includes('-') ? Number(base.split('-')[1]) : null });
+    assert.deepEqual(parseShard(base), { base, gen: 1, rules: 1, market: Number(base.split('-')[0]), outcome: base.includes('-') ? Number(base.split('-')[1]) : null });
     assert.equal(parentOf(base), null);
   }
   assert.equal(shardName('19102', 2), '19102.g2'); assert.equal(shardName('19102-1', 12), '19102-1.g12');
@@ -33,7 +33,13 @@ test('generation 1 IS today\'s shard string: the same shardId and the same topic
 
 test('parse round trip, and the spellings that are not shards (so each generation has exactly one string and one shardId)', () => {
   for (const s of ['1', '19102', '19102.g2', '19102.g10', '19102-0', '19102-3.g7']) assert.equal(shardName(parseShard(s).base, parseShard(s).gen), s);
-  assert.deepEqual(parseShard('19102-3.g7'), { base: '19102-3', gen: 7, market: 19102, outcome: 3 });
+  assert.deepEqual(parseShard('19102-3.g7'), { base: '19102-3', gen: 7, rules: 1, market: 19102, outcome: 3 });
+  // an outcome shard (`<market>-<outcome>`, the per-market layout §7.8) at a later generation under rule-set 2: both
+  // suffixes compose, in one spelling — a layout switch may also opt into rule-set 2
+  for (const s of ['19102-1.g2.r2', '19102-0.g12.r2']) { const p = parseShard(s); assert.equal(shardName(p.base, p.gen, p.rules), s); }
+  assert.deepEqual(parseShard('19102-1.g3.r2'), { base: '19102-1', gen: 3, rules: 2, market: 19102, outcome: 1 });
+  assert.equal(parentOf('19102-1.g3.r2'), '19102-1.g2.r2'); assert.equal(parentOf('19102-1.g2.r2'), '19102-1');
+  for (const bad of ['19102-1.r2', '19102-1.g1.r2', '19102-1.g2.r1', '19102-01.g2.r2', '19102-1.r2.g2']) assert.equal(parseShard(bad), null, `${JSON.stringify(bad)} parsed`);
   assert.equal(parentOf('19102.g2'), '19102'); assert.equal(parentOf('19102.g3'), '19102.g2'); assert.equal(parentOf('5-1.g2'), '5-1');
   for (const bad of ['19102.g1', '19102.g0', '19102.g01', '019102', '19102-01', '19102.', '19102.g', 'g2', '-1', '19102.g-2', '19102.G2', '', ' 19102', 'A', '1.5', null, undefined]) assert.equal(parseShard(bad), null, `${JSON.stringify(bad)} parsed`);
   assert.throws(() => shardName('19102', 0)); assert.throws(() => shardName('19102', 1.5)); assert.throws(() => shardName('019102', 2)); assert.throws(() => shardName('19102.g2', 3));
@@ -104,7 +110,7 @@ test('a genesis that carries the book it links is voted ok, a partly filled orde
   book.close();
   const { votes, st } = await mine('4545.g2', [g, next]);
   assert.equal(votes.length, 2); assert.ok(votes.every((v) => v.ok), JSON.stringify(votes.map((v) => v.why)));
-  assert.deepEqual(votes[0].caps, [GEN_CAP], 'a vote advertises that this build follows generations');
+  assert.deepEqual(votes[0].caps, [GEN_CAP, 'rules2', 'layout'], 'a vote advertises that this build follows generations (and rule-set 2, and the per-market layout, §7.7–7.8)');
   assert.equal(votes[1].fills, 1, 'the taker crossed the CARRIED partial: the book really holds it');
   assert.equal(st.generation, 2); assert.equal(st.sealed, null); assert.equal(st.stalled, null);
 });

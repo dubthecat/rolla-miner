@@ -60,6 +60,12 @@ export const parseShards = (s) => [...new Set(String(s || '').split(',').map((x)
 /// base (the engine cannot point a fleet at another market's shard), and a row without it — an engine older than
 /// generations — is today's name. A build older than this ignores the field and stays on the sealed generation-1
 /// topic, where it sees the seal (a record of another shard, to it) and never votes again.
+///
+/// PER-MARKET LAYOUT (docs/L3-MINERS.md §7.8): a market the engine sequences as one shard per outcome names
+/// `<market>-<outcome>(.gN)` in each of its rows. That is followed too — a row may name a shard of its OWN market,
+/// either the market-wide base or its own outcome's base, never another market's or another outcome's — so a fleet
+/// follows an engine whose markets mix the two layouts whatever its own `byOutcome` says. The build before this one
+/// accepted only the base `byOutcome` implies, so it keeps the market-wide name and idles on the sealed topic.
 export function shardsOfMarkets(markets, { byOutcome = false } = {}) {
   const out = new Set();
   for (const m of Array.isArray(markets) ? markets : []) {
@@ -67,9 +73,11 @@ export function shardsOfMarkets(markets, { byOutcome = false } = {}) {
     const market = Number(typeof m === 'object' ? (m.market ?? m.id) : m);
     if (!Number.isFinite(market) || market < 0) continue;
     const outcome = Number(typeof m === 'object' ? (m.outcome ?? 0) : 0);
-    const legacy = byOutcome ? `${market}-${Number.isFinite(outcome) ? outcome : 0}` : String(market);
+    const o = Number.isFinite(outcome) ? outcome : 0;
+    const legacy = byOutcome ? `${market}-${o}` : String(market);
     const p = typeof m === 'object' && typeof m.shard === 'string' ? parseShard(m.shard) : null;
-    out.add(p && p.base === legacy ? m.shard : legacy);
+    const own = !!p && (p.base === legacy || p.base === String(market) || p.base === `${market}-${o}`);
+    out.add(own ? m.shard : legacy);
   }
   return [...out].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
 }
