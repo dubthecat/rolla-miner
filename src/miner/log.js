@@ -299,7 +299,8 @@ export function createFileLog({ dir, pollMs = 5, fsync = false, logger = null } 
 /// waiting on a coordinator buried under twenty thousand dead groups.
 export async function createKafkaLog({ brokers, clientId = 'rolla-l3', groupPrefix = 'rolla-l3', ssl = undefined, sasl = undefined, logger = null, partitions = 1, replication = 1, acks = -1, connectionTimeout = 10000, retries = 2, readTimeoutMs = 15000, pollWaitMs = 15000,
   maxPart = 2 << 20, maxFetch = 4 << 20, reader: readerKind = 'kafkajs', readMaxMs = null,
-  kafkajs = null   // a stand-in for the kafkajs module ({ Kafka, logLevel }): a test's broker, so the admin's failures can be staged without one
+  kafkajs = null,  // a stand-in for the kafkajs module ({ Kafka, logLevel }): a test's broker, so the admin's failures can be staged without one
+  rebuildMs = 15000   // the least time between two rebuilds of the broker clients (rebuildClients below)
 } = {}) {
   const list = Array.isArray(brokers) ? brokers : String(brokers || '').split(',').map((s) => s.trim()).filter(Boolean);
   if (!list.length) throw new Error('KafkaLog needs L3_KAFKA_BROKERS');
@@ -309,9 +310,51 @@ export async function createKafkaLog({ brokers, clientId = 'rolla-l3', groupPref
   // a bounded retry: an engine booting against a dead broker must fail in seconds and say so, not spend half a
   // minute in kafkajs's exponential backoff before anyone learns the log is unavailable
   const kafka = new Kafka({ clientId, brokers: list, ssl, sasl, connectionTimeout, logLevel: logLevel.ERROR, retry: { retries: Number(retries) } });
-  const producer = kafka.producer({ allowAutoTopicCreation: true, idempotent: true, maxInFlightRequests: 1 });
+  let producer = kafka.producer({ allowAutoTopicCreation: true, idempotent: true, maxInFlightRequests: 1 });
   await producer.connect();
-  const admin = kafka.admin(); await admin.connect();
+  let admin = kafka.admin(); await admin.connect();
+  // A POISONED CLIENT (2026-12-01). kafkajs keeps, per admin and per producer, every topic it ever asked about or wrote
+  // to, refreshes the metadata of ALL of them together, and throws for the whole answer when ANY of them is gone
+  // (protocol/requests/metadata/v0/response.js). So when the engine's retirement sweep deleted 32 resolved shards'
+  // topics, every miner's client failed every later metadata refresh: a new shard's fetchTopicOffsets kept answering
+  // "This server does not host this topic-partition" (236+ start failures a miner, catch-up pool full), and new
+  // markets got no finality until the miners were restarted. The cure is the restart's: a fresh admin and producer,
+  // whose target sets hold only what is asked of them from then on. withLeader() asks for it when a topic the broker
+  // LISTS still fails like that; at most once per CLIENT_REBUILD_MS.
+  // The admin (the half a miner's offset questions poison) is rebuilt first and swapped on its own, so a producer that
+  // cannot connect (a broker still loading refuses InitProducerId) does not keep the poisoned admin in place; whatever
+  // was half-made is disconnected; a failed rebuild arms the same interval as a good one. A replaced client can be
+  // reconnected by a kafkajs retrier that was still running on it, so the replaced ones are kept and disconnected
+  // again a little later, and by close(). Nothing is rebuilt after close().
+  const CLIENT_REBUILD_MS = Math.max(0, Number(rebuildMs) || 0);
+  const POISON = /does not host this topic-partition|UNKNOWN_TOPIC_OR_PARTITION/i;
+  const cstats = { rebuilds: 0, failed: 0, lastRebuildAt: 0, lastRebuildWhy: null, lastError: null };
+  let rebuilding = null, closed = false; const retired = new Set();
+  const retire = (c) => { if (!c) return; retired.add(c); c.disconnect().catch(() => { });
+    const t = setTimeout(() => { c.disconnect().catch(() => { }); }, 10000); t.unref?.(); };
+  async function fresh(make) { const c = make(); try { await c.connect(); return c; } catch (e) { try { await c.disconnect(); } catch { } throw e; } }
+  function rebuildClients(why) {
+    if (closed) return Promise.resolve(false);
+    if (rebuilding) return rebuilding;
+    if (Date.now() - cstats.lastRebuildAt < CLIENT_REBUILD_MS) return Promise.resolve(false);
+    cstats.lastRebuildAt = Date.now();
+    rebuilding = (async () => {
+      let did = false;
+      try { const a2 = await fresh(() => kafka.admin()); if (closed) { await a2.disconnect().catch(() => { }); return false; } const old = admin; admin = a2; retire(old); did = true; }
+      catch (e) { cstats.failed++; cstats.lastError = `admin: ${e.message}`; logger && logger(`[l3log] rebuilding the broker admin failed: ${e.message}`); }
+      try { const p2 = await fresh(() => kafka.producer({ allowAutoTopicCreation: true, idempotent: true, maxInFlightRequests: 1 })); if (closed) { await p2.disconnect().catch(() => { }); return did; } const old = producer; producer = p2; retire(old); did = true; }
+      catch (e) { cstats.failed++; cstats.lastError = `producer: ${e.message}`; logger && logger(`[l3log] rebuilding the broker producer failed: ${e.message}`); }
+      if (did) { cstats.rebuilds++; cstats.lastRebuildWhy = why; logger && logger(`[l3log] rebuilt the broker clients (${why}): a client that once touched a deleted topic fails every metadata refresh`); }
+      return did;
+    })().finally(() => { rebuilding = null; });
+    return rebuilding;
+  }
+  /// `fn` once more after a rebuild when it failed like a poisoned client (an exact sign for calls that do not need the
+  /// topic to exist: createTopics of a NEW topic, deleteTopics); otherwise its error as it was
+  async function curing(what, fn) {
+    try { return await fn(); }
+    catch (e) { if (!POISON.test(e?.message || '') || !(await rebuildClients(what).catch(() => false))) throw e; return fn(); }
+  }
   const known = new Set(); const consumers = new Set();
   // The native reader, when asked for: one connection and no consumer group for every topic this process follows
   // (engine/l3/kafka/reader.js). Produce and admin stay on kafkajs — they are rare and cost nothing — so this is a
@@ -350,12 +393,12 @@ export async function createKafkaLog({ brokers, clientId = 'rolla-l3', groupPref
   /// one partition, always. If the topic exists with more, say so loudly rather than sequencing into ambiguity.
   async function ensure(topic) {
     if (known.has(topic)) return;
-    try { await admin.createTopics({ topics: [{ topic, numPartitions: partitions, replicationFactor: replication }], waitForLeaders: true }); } catch {}
+    try { await curing(`create ${topic}`, () => admin.createTopics({ topics: [{ topic, numPartitions: partitions, replicationFactor: replication }], waitForLeaders: true })); } catch {}
     try {
       const md = await admin.fetchTopicMetadata({ topics: [topic] });
       const n = md.topics[0]?.partitions?.length || 1;
       if (n !== 1) throw new Error(`topic ${topic} has ${n} partitions; the L3 log needs exactly 1 (the partition order is the consensus)`);
-    } catch (e) { if (/needs exactly 1/.test(e.message)) throw e; }
+    } catch (e) { if (/needs exactly 1/.test(e.message)) throw e; return; }   // not known yet: asked again next time
     known.add(topic);
   }
   /// a topic that was just auto-created has no leader for a moment and the broker answers "This server does not
@@ -366,15 +409,25 @@ export async function createKafkaLog({ brokers, clientId = 'rolla-l3', groupPref
   // it throws a TypeError, "Cannot destructure property 'partitions' of 'low.pop(...)'". The same question a second
   // later answers. It is retried here like a leader that is not there yet; one that never clears still throws.
   const NO_LEADER = /does not host this topic-partition|LEADER_NOT_AVAILABLE|NOT_LEADER|UNKNOWN_TOPIC_OR_PARTITION|not the leader|Cannot destructure property 'partitions'/i;
-  async function withLeader(what, fn, attempts = 20) {
+  async function withLeader(what, fn, attempts = 20, topic = null) {
     for (let i = 0; ; i++) {
       try { return await fn(); }
-      catch (e) { if (!NO_LEADER.test(e.message || '') || i >= attempts - 1) throw e; if (i === 0) logger && logger(`[l3log] ${what}: waiting for the partition leader (${e.message.slice(0, 60)})`); await new Promise((r) => setTimeout(r, 1000)); }
+      catch (e) {
+        if (!NO_LEADER.test(e.message || '') || i >= attempts - 1) throw e;
+        if (i === 0) logger && logger(`[l3log] ${what}: waiting for the partition leader (${e.message.slice(0, 60)})`);
+        // past a fresh topic's first seconds without a leader: if the broker LISTS the topic, the client's view is what
+        // is wrong (a poisoned target set, above) — a fresh client, then the same question again
+        if (topic && i >= 2 && !closed && POISON.test(e.message || '')) {
+          let listed = false; try { listed = (await admin.listTopics()).includes(topic); } catch { }
+          if (listed) { try { await rebuildClients(`${what}: the broker lists ${topic} but the client cannot see it`); } catch (e2) { logger && logger(`[l3log] rebuilding the broker clients failed: ${e2.message}`); } }
+        }
+        await new Promise((r) => setTimeout(r, 1000));
+      }
     }
   }
   async function send(topic, msgs, encoded = null) {
     await ensure(topic);
-    const r = await withLeader(`produce ${topic}`, () => producer.send({ topic, acks, messages: msgs.map((m, i) => ({ key: String(m.shard ?? m.index ?? ''), value: encodedAt(encoded, i, m) })) }));
+    const r = await withLeader(`produce ${topic}`, () => producer.send({ topic, acks, messages: msgs.map((m, i) => ({ key: String(m.shard ?? m.index ?? ''), value: encodedAt(encoded, i, m) })) }), 20, topic);
     const base = r?.[0]?.baseOffset ?? r?.[0]?.offset;
     return base != null ? Number(base) : -1;
   }
@@ -386,7 +439,7 @@ export async function createKafkaLog({ brokers, clientId = 'rolla-l3', groupPref
     async offset(topic, { create = false } = {}) {
       if (create) await ensure(topic);
       else if (!(await exists(topic))) return 0;
-      const o = await withLeader(`offsets ${topic}`, () => admin.fetchTopicOffsets(topic));
+      const o = await withLeader(`offsets ${topic}`, () => admin.fetchTopicOffsets(topic), 20, topic);
       return Number(o?.[0]?.high ?? 0);
     },
     exists,
@@ -394,6 +447,8 @@ export async function createKafkaLog({ brokers, clientId = 'rolla-l3', groupPref
     async topics() { try { return await admin.listTopics(); } catch { return []; } },
     /// the native reader's counters, or null when this log reads through kafkajs
     readerStats: () => (native ? native.stats() : null),
+    /// how often the admin/producer were rebuilt because their metadata was poisoned (see rebuildClients)
+    clientStats: () => ({ ...cstats }),
     /// the shard's OWNER creates its topics, explicitly, once — readers never do
     async ensureTopic(topic) { await ensure(topic); known.add(topic); return true; },
     /// watermark-driven: the records the topic holds NOW from `fromOffset` (at most `limit`), returned as soon as
@@ -422,7 +477,7 @@ export async function createKafkaLog({ brokers, clientId = 'rolla-l3', groupPref
     async range(topic) {
       if (!(await present(topic))) return { low: 0, high: 0 };
       let o;
-      try { o = await withLeader(`offsets ${topic}`, () => admin.fetchTopicOffsets(topic)); }
+      try { o = await withLeader(`offsets ${topic}`, () => admin.fetchTopicOffsets(topic), 20, topic); }
       catch (e) { known.delete(topic); throw e; }      // the topic may be gone: the next call asks the broker again rather than this cache
       const p = Array.isArray(o) ? (o.find((x) => Number(x.partition) === 0) || o[0]) : null;
       const hi = p == null ? NaN : Number(p.high), lo = p == null ? NaN : Number(p.low ?? 0);
@@ -430,7 +485,10 @@ export async function createKafkaLog({ brokers, clientId = 'rolla-l3', groupPref
       return { low: Math.min(hi, Math.max(0, lo)), high: hi };
     },
     /// delete a topic (scratch topics of a check; never a shard's)
-    async drop(topic) { known.delete(topic); await admin.deleteTopics({ topics: [topic] }); },
+    async drop(topic) { known.delete(topic); await curing(`drop ${topic}`, () => admin.deleteTopics({ topics: [topic] })); },
+    /// the retirement sweep, after it dropped topics: a fresh producer, whose target set no longer names them (an old
+    /// one, on a broker that auto-creates, would bring them back at its next metadata refresh)
+    rebuildClients: (why) => rebuildClients(why),
     /// `create` false makes this a pure reader. A shard's log is deleted once its market has resolved and its quorum
     /// has finalised every index; a reader that creates on subscribe resurrects that topic — empty, and still holding
     /// the broker's per-topic floor — the moment any miner sweeps it, which is why deleting them by hand never stuck.
@@ -504,6 +562,9 @@ export async function createKafkaLog({ brokers, clientId = 'rolla-l3', groupPref
       return { async close() { consumers.delete(consumer); try { await consumer.disconnect(); } catch {} } };
     },
     async close() {
+      closed = true; if (rebuilding) { try { await rebuilding; } catch { } }
+      for (const c of retired) { try { await c.disconnect(); } catch { } }
+      retired.clear();
       if (native) { try { await native.stop(); } catch { } }
       if (nativeConn) { try { nativeConn.close(); } catch { } }
       for (const c of consumers) { try { await c.disconnect(); } catch {} }

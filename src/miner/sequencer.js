@@ -801,6 +801,10 @@ export function createSequencerRig({
     // 11 retirements. Only the first few sweeps after boot may retry, which is the window the cache actually needs.
     if (unknown > 0 && retired === 0 && rstats.runs <= RETIRE_RETRIES) { setTimeout(() => { sweepRetired().catch(() => { }); }, RETIRE_RETRY_MS).unref?.(); }
     if (retired) logFn(`[l3rig] retired ${retired} shard(s): their markets have resolved and their quorums finalised every index — ${rstats.dropped} topic(s) dropped in all`);
+    // this process's own producer once wrote to the topics just dropped: kafkajs keeps them in its target set, and on a
+    // broker that auto-creates its next metadata refresh would bring them back (empty), on one that does not it would
+    // fail every refresh after (the 2026-12-01 incident, on the miners' side). A fresh pair of clients names none of them.
+    if (retired && typeof impl.rebuildClients === 'function') { try { await impl.rebuildClients(`retired ${retired} shard(s)`); } catch { } }
     return rstats;
   }
 
